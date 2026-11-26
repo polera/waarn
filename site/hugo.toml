@@ -1,4 +1,4 @@
 baseURL = "https://warn.local/"
 languageCode = "en-us"
-title = "warn — AI Gateway"
+title = "warn — Weighted Agent Routing Network"
 disableKinds = ["taxonomy", "term", "RSS", "sitemap"]
