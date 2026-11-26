@@ -1,0 +1,91 @@
+defmodule WarnWeb.Plugs.AuthPlug do
+  import Plug.Conn
+
+  alias Warn.{Auth, Budget, RateLimit}
+
+  def init(opts), do: opts
+
+  def call(conn, opts) do
+    mode = Keyword.get(opts, :mode, :proxy)
+    token = extract_token(conn)
+
+    case mode do
+      :admin -> handle_admin(conn, token)
+      :proxy -> handle_proxy(conn, token)
+    end
+  end
+
+  defp handle_admin(conn, token) do
+    case Auth.authenticate_admin(token) do
+      {:ok, principal} ->
+        assign(conn, :warn_principal, principal)
+
+      {:error, :forbidden} ->
+        halt_json(conn, 403, "forbidden", "admin master key required")
+
+      {:error, _} ->
+        halt_json(conn, 401, "authentication_error", "invalid or missing master key")
+    end
+  end
+
+  defp handle_proxy(conn, token) do
+    cond do
+      is_nil(token) and not Auth.auth_required?() ->
+        assign(conn, :warn_principal, nil)
+
+      true ->
+        with {:ok, principal} <- Auth.authenticate(token),
+             :ok <- maybe_authorize_model(principal, conn.params["model"]),
+             :ok <- Budget.check_budget(principal),
+             :ok <- RateLimit.check_limits(principal) do
+          assign(conn, :warn_principal, principal)
+        else
+          {:error, :missing_api_key} ->
+            halt_json(conn, 401, "authentication_error", "missing api key")
+
+          {:error, :invalid_api_key} ->
+            halt_json(conn, 401, "authentication_error", "invalid api key")
+
+          {:error, :api_key_expired} ->
+            halt_json(conn, 401, "authentication_error", "api key expired")
+
+          {:error, :model_not_allowed} ->
+            halt_json(conn, 403, "permission_error", "model not allowed for this api key")
+
+          {:error, :budget_exceeded} ->
+            halt_json(conn, 429, "budget_exceeded", "budget limit exceeded")
+
+          {:error, {:rate_limited, limit_type, retry_after}} ->
+            conn
+            |> put_resp_header("retry-after", Integer.to_string(retry_after))
+            |> halt_json(429, "rate_limit_error", "#{limit_type} rate limit exceeded")
+        end
+    end
+  end
+
+  defp maybe_authorize_model(_principal, nil), do: :ok
+  defp maybe_authorize_model(principal, model), do: Auth.authorize_model(principal, model)
+
+  defp extract_token(conn) do
+    case get_req_header(conn, "authorization") do
+      ["Bearer " <> token | _] ->
+        String.trim(token)
+
+      ["bearer " <> token | _] ->
+        String.trim(token)
+
+      _ ->
+        case get_req_header(conn, "x-api-key") do
+          [token | _] -> String.trim(token)
+          _ -> nil
+        end
+    end
+  end
+
+  defp halt_json(conn, status, type, message) do
+    conn
+    |> put_resp_content_type("application/json")
+    |> send_resp(status, Jason.encode!(%{error: %{type: type, message: message}}))
+    |> halt()
+  end
+end

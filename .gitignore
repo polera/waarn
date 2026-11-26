@@ -1,0 +1,12 @@
+/_build/
+/cover/
+/deps/
+/doc/
+/.fetch
+erl_crash.dump
+*.ez
+*.beam
+.elixir_ls/
+/site/public/
+/site/resources/
+AGENTS.md

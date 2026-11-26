@@ -1,0 +1,4 @@
+baseURL = "https://warn.local/"
+languageCode = "en-us"
+title = "warn — AI Gateway"
+disableKinds = ["taxonomy", "term", "RSS", "sitemap"]

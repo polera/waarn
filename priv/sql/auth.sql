@@ -1,0 +1,80 @@
+-- name: insert_organization
+INSERT INTO organizations (id, name, max_budget_usd, budget_reset_at, inserted_at, updated_at)
+VALUES (:id, :name, :max_budget_usd, :budget_reset_at, :inserted_at, :updated_at);
+
+-- name: list_organizations
+SELECT id, name, max_budget_usd, budget_reset_at, inserted_at, updated_at
+FROM organizations
+ORDER BY inserted_at DESC;
+
+-- name: insert_team
+INSERT INTO teams (id, organization_id, name, max_budget_usd, rpm_limit, tpm_limit, inserted_at, updated_at)
+VALUES (:id, :organization_id, :name, :max_budget_usd, :rpm_limit, :tpm_limit, :inserted_at, :updated_at);
+
+-- name: list_teams
+SELECT id, organization_id, name, max_budget_usd, rpm_limit, tpm_limit, inserted_at, updated_at
+FROM teams
+ORDER BY inserted_at DESC;
+
+-- name: insert_user
+INSERT INTO users (id, team_id, email, role, max_budget_usd, inserted_at, updated_at)
+VALUES (:id, :team_id, :email, :role, :max_budget_usd, :inserted_at, :updated_at);
+
+-- name: list_users
+SELECT id, team_id, email, role, max_budget_usd, inserted_at, updated_at
+FROM users
+ORDER BY inserted_at DESC;
+
+-- name: insert_api_key
+INSERT INTO api_keys (
+  id,
+  key_prefix,
+  key_hash,
+  organization_id,
+  team_id,
+  user_id,
+  allowed_models,
+  max_budget_usd,
+  rpm_limit,
+  tpm_limit,
+  expires_at,
+  inserted_at,
+  updated_at
+)
+VALUES (
+  :id,
+  :key_prefix,
+  :key_hash,
+  :organization_id,
+  :team_id,
+  :user_id,
+  :allowed_models,
+  :max_budget_usd,
+  :rpm_limit,
+  :tpm_limit,
+  :expires_at,
+  :inserted_at,
+  :updated_at
+);
+
+-- name: find_api_key_by_hash
+SELECT
+  id,
+  key_prefix,
+  key_hash,
+  organization_id,
+  team_id,
+  user_id,
+  allowed_models,
+  max_budget_usd,
+  rpm_limit,
+  tpm_limit,
+  expires_at,
+  inserted_at,
+  updated_at
+FROM api_keys
+WHERE key_hash = :key_hash;
+
+-- name: delete_api_key_by_hash
+DELETE FROM api_keys
+WHERE key_hash = :key_hash;

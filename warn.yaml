@@ -1,0 +1,42 @@
+model_list:
+  - model_name: gpt-4o-mini
+    params:
+      provider: openai
+      model: gpt-4o-mini
+      api_base: https://api.openai.com/v1
+      api_key: ${OPENAI_API_KEY}
+
+  - model_name: gemini-2.5-flash
+    params:
+      provider: vertex
+      model: gemini-2.5-flash
+      project_id: ${VERTEX_PROJECT_ID}
+      location: ${VERTEX_LOCATION}
+      credentials_file: ${GOOGLE_APPLICATION_CREDENTIALS}
+
+  - model_name: claude-sonnet
+    params:
+      provider: anthropic
+      model: claude-sonnet-4-20250514
+      api_key: ${ANTHROPIC_API_KEY}
+
+  - model_name: bedrock-claude
+    params:
+      provider: bedrock
+      model: anthropic.claude-3-5-sonnet-20241022-v2:0
+      region: ${AWS_REGION}
+      aws_access_key_id: ${AWS_ACCESS_KEY_ID}
+      aws_secret_access_key: ${AWS_SECRET_ACCESS_KEY}
+
+router_settings:
+  routing_strategy: round_robin
+  num_retries: 1
+  cooldown_time_ms: 30000
+  failure_threshold: 2
+  fallbacks:
+    gpt-4o-mini:
+      - gemini-2.5-flash
+
+cache_settings:
+  enabled: true
+  ttl_seconds: 300
