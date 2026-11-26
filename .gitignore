@@ -9,4 +9,5 @@ erl_crash.dump
 .elixir_ls/
 /site/public/
 /site/resources/
+/.data/
 AGENTS.md

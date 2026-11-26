@@ -21,6 +21,12 @@ defmodule Warn.Cache do
   end
 
   def reset do
+    apply_remote_reset()
+    Warn.Cluster.broadcast(:cache_flush)
+    :ok
+  end
+
+  def apply_remote_reset do
     :ets.delete_all_objects(@table)
     :ok
   end
@@ -84,7 +90,7 @@ defmodule Warn.Cache do
   end
 
   defp fetch_raw(key) do
-    case Process.whereis(Warn.Redis) do
+    case Process.whereis(Warn.Valkey) do
       nil ->
         fetch_ets(key)
 
@@ -100,7 +106,7 @@ defmodule Warn.Cache do
   defp store_raw(key, value, ttl) do
     encoded = Jason.encode!(value)
 
-    case Process.whereis(Warn.Redis) do
+    case Process.whereis(Warn.Valkey) do
       nil ->
         expires_at = System.monotonic_time(:second) + ttl
         :ets.insert(@table, {key, encoded, expires_at})

@@ -124,10 +124,18 @@ defmodule Warn.Budget do
   end
 
   defp add_spend(scope_key, amount) when amount > 0 do
+    apply_remote_spend(scope_key, amount)
+    Warn.Cluster.broadcast({:spend_add, scope_key, amount})
+    :ok
+  end
+
+  defp add_spend(_scope_key, _amount), do: :ok
+
+  def apply_remote_spend(scope_key, amount) when amount > 0 do
     prev = current_spend(scope_key)
     :ets.insert(@table, {scope_key, Float.round(prev + amount, 8)})
     :ok
   end
 
-  defp add_spend(_scope_key, _amount), do: :ok
+  def apply_remote_spend(_scope_key, _amount), do: :ok
 end

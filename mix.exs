@@ -38,6 +38,7 @@ defmodule Warn.MixProject do
       {:postgrex, ">= 0.0.0"},
       {:ayesql, "~> 1.1"},
       {:redix, "~> 1.5"},
+      {:libcluster, "~> 3.5"},
       {:yaml_elixir, "~> 2.11"},
       {:telemetry_metrics, "~> 1.1"},
       {:telemetry_metrics_prometheus_core, "~> 1.2"},

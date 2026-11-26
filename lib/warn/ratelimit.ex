@@ -97,7 +97,7 @@ defmodule Warn.RateLimit do
   end
 
   defp increment_counter(key, amount) do
-    case redis_conn() do
+    case valkey_conn() do
       nil ->
         :ets.update_counter(@table, key, {2, amount}, {key, 0})
 
@@ -110,7 +110,7 @@ defmodule Warn.RateLimit do
   end
 
   defp get_counter(key) do
-    case redis_conn() do
+    case valkey_conn() do
       nil ->
         case :ets.lookup(@table, key) do
           [{_, count}] -> count
@@ -126,8 +126,8 @@ defmodule Warn.RateLimit do
     end
   end
 
-  defp redis_conn do
-    Process.whereis(Warn.Redis)
+  defp valkey_conn do
+    Process.whereis(Warn.Valkey)
   end
 
   defp current_bucket do

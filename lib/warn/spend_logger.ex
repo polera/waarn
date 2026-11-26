@@ -52,6 +52,47 @@ defmodule Warn.SpendLogger do
     GenServer.call(__MODULE__, :reset)
   end
 
+  def hydrate_from_repo do
+    if Process.whereis(Warn.Repo) != nil do
+      case SpendLogs.list_spend_logs(limit: @max_recent_logs) do
+        {:ok, rows} ->
+          rows
+          |> Enum.reverse()
+          |> Enum.each(fn row ->
+            entry = normalize_db_row(row)
+            seq = System.unique_integer([:monotonic, :positive])
+            :ets.insert(@table, {seq, entry})
+
+            if entry.api_key_id do
+              Warn.Budget.apply_remote_spend({:key, entry.api_key_id}, entry.spend_usd)
+            end
+
+            if entry.team_id do
+              Warn.Budget.apply_remote_spend({:team, entry.team_id}, entry.spend_usd)
+            end
+          end)
+
+        _ ->
+          :ok
+      end
+    end
+
+    :ok
+  end
+
+  defp normalize_db_row(row) do
+    Map.new(row, fn
+      {k, %Decimal{} = d} ->
+        {k, Decimal.to_float(d)}
+
+      {k, <<_::128>> = bin} when k in [:id, :api_key_id, :team_id, :user_id] ->
+        {k, Ecto.UUID.load!(bin)}
+
+      {k, v} ->
+        {k, v}
+    end)
+  end
+
   @impl true
   def handle_cast({:enqueue, entry}, state) do
     trim_recent()

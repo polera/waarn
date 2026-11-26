@@ -1,0 +1,89 @@
+defmodule Warn.Cluster do
+  use GenServer
+
+  alias Warn.{Auth, Budget, Cache, Config}
+  alias Warn.Router.DeploymentTracker
+
+  @topic "warn:cluster"
+  @ui_topic "warn:cluster_ui"
+
+  def start_link(opts \\ []) do
+    GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+  end
+
+  @impl true
+  def init(_opts) do
+    Phoenix.PubSub.subscribe(Warn.PubSub, @topic)
+    :net_kernel.monitor_nodes(true)
+    {:ok, %{}}
+  end
+
+  def nodes do
+    [Node.self() | Node.list()]
+  end
+
+  def broadcast(event) do
+    if Process.whereis(Warn.PubSub) != nil do
+      Phoenix.PubSub.broadcast(Warn.PubSub, @topic, {:cluster_event, Node.self(), event})
+    end
+
+    :ok
+  end
+
+  @impl true
+  def handle_info({:cluster_event, origin, _event}, state) when origin == node() do
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_info({:cluster_event, _origin, event}, state) do
+    apply_event(event)
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_info({:nodeup, _node}, state) do
+    Phoenix.PubSub.broadcast(Warn.PubSub, @ui_topic, {:cluster_nodes_changed, nodes()})
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_info({:nodedown, _node}, state) do
+    Phoenix.PubSub.broadcast(Warn.PubSub, @ui_topic, {:cluster_nodes_changed, nodes()})
+    {:noreply, state}
+  end
+
+  defp apply_event({:deployment_failure, deployment_id, threshold, cooldown_ms}) do
+    DeploymentTracker.apply_remote_failure(deployment_id, threshold, cooldown_ms)
+  end
+
+  defp apply_event({:deployment_clear_cooldown, deployment_id}) do
+    DeploymentTracker.apply_remote_clear(deployment_id)
+  end
+
+  defp apply_event({:key_upsert, record}) do
+    Auth.apply_remote_key_upsert(record)
+  end
+
+  defp apply_event({:key_delete, key_hash, id}) do
+    Auth.apply_remote_key_delete(key_hash, id)
+  end
+
+  defp apply_event({:spend_add, scope_key, amount}) do
+    Budget.apply_remote_spend(scope_key, amount)
+  end
+
+  defp apply_event({:cache_settings, settings}) do
+    Config.apply_remote_cache_settings(settings)
+  end
+
+  defp apply_event(:cache_flush) do
+    Cache.apply_remote_reset()
+  end
+
+  defp apply_event({:guardrails, guardrails}) do
+    Config.apply_remote_guardrails(guardrails)
+  end
+
+  defp apply_event(_), do: :ok
+end

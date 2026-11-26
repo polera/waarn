@@ -67,6 +67,12 @@ defmodule Warn.Config do
   end
 
   def put_cache_settings(settings) when is_map(settings) do
+    apply_remote_cache_settings(settings)
+    Warn.Cluster.broadcast({:cache_settings, settings})
+    :ok
+  end
+
+  def apply_remote_cache_settings(settings) when is_map(settings) do
     merged = Map.merge(@default_cache_settings, settings)
     :persistent_term.put(@cache_key, merged)
     :ok
@@ -77,6 +83,12 @@ defmodule Warn.Config do
   end
 
   def put_guardrails(guardrails) when is_list(guardrails) do
+    apply_remote_guardrails(guardrails)
+    Warn.Cluster.broadcast({:guardrails, guardrails})
+    :ok
+  end
+
+  def apply_remote_guardrails(guardrails) when is_list(guardrails) do
     :persistent_term.put(@guardrails_key, guardrails)
     :ok
   end

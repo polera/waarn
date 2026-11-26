@@ -75,6 +75,24 @@ SELECT
 FROM api_keys
 WHERE key_hash = :key_hash;
 
+-- name: list_api_keys
+SELECT
+  id,
+  key_prefix,
+  key_hash,
+  organization_id,
+  team_id,
+  user_id,
+  allowed_models,
+  max_budget_usd,
+  rpm_limit,
+  tpm_limit,
+  expires_at,
+  inserted_at,
+  updated_at
+FROM api_keys
+ORDER BY inserted_at DESC;
+
 -- name: delete_api_key_by_hash
 DELETE FROM api_keys
 WHERE key_hash = :key_hash;

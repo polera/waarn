@@ -14,9 +14,11 @@ defmodule Warn.Application do
         Warn.Cache,
         Warn.SpendLogger,
         Warn.Budget,
-        Warn.Config
+        Warn.Config,
+        Warn.Cluster
       ] ++
-        redis_children() ++
+        cluster_children() ++
+        valkey_children() ++
         repo_children() ++
         [
           WarnWeb.Endpoint,
@@ -27,10 +29,17 @@ defmodule Warn.Application do
     Supervisor.start_link(children, opts)
   end
 
-  defp redis_children do
-    case Application.get_env(:warn, :redis_url) do
+  defp cluster_children do
+    case Application.get_env(:warn, :cluster_topologies, []) do
+      [] -> []
+      topologies -> [{Cluster.Supervisor, [topologies, [name: Warn.ClusterSupervisor]]}]
+    end
+  end
+
+  defp valkey_children do
+    case Application.get_env(:warn, :valkey_url) do
       url when is_binary(url) and url != "" ->
-        [{Redix, {url, [name: Warn.Redis]}}]
+        [{Redix, {url, [name: Warn.Valkey]}}]
 
       _ ->
         []
@@ -41,7 +50,12 @@ defmodule Warn.Application do
     if Application.get_env(:warn, :start_repo, false) do
       [
         Warn.Repo,
-        {Task, fn -> Ecto.Migrator.run(Warn.Repo, :up, all: true) end}
+        {Task,
+         fn ->
+           Ecto.Migrator.run(Warn.Repo, :up, all: true)
+           Warn.Auth.hydrate_from_repo()
+           Warn.SpendLogger.hydrate_from_repo()
+         end}
       ]
     else
       []

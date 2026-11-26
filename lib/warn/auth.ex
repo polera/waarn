@@ -118,6 +118,7 @@ defmodule Warn.Auth do
 
     :ets.insert(@table, {{:key, key_hash}, record})
     :ets.insert(@table, {{:key_id, id}, key_hash})
+    Warn.Cluster.broadcast({:key_upsert, record})
     persist_async(fn -> AuthQueries.insert_api_key(dump_uuids(Map.delete(record, :type))) end)
 
     {:ok, Map.put(record, :key, raw_key)}
@@ -148,17 +149,108 @@ defmodule Warn.Auth do
         |> Map.put(:updated_at, DateTime.utc_now())
 
       :ets.insert(@table, {{:key, record.key_hash}, updated})
+      Warn.Cluster.broadcast({:key_upsert, updated})
       {:ok, updated}
     end
   end
 
   def delete_key(raw_key_or_id) do
     with {:ok, record} <- get_key_info(raw_key_or_id) do
-      :ets.delete(@table, {:key, record.key_hash})
-      :ets.delete(@table, {:key_id, record.id})
+      apply_remote_key_delete(record.key_hash, record.id)
+      Warn.Cluster.broadcast({:key_delete, record.key_hash, record.id})
       persist_async(fn -> AuthQueries.delete_api_key_by_hash(key_hash: record.key_hash) end)
       :ok
     end
+  end
+
+  def apply_remote_key_upsert(record) do
+    :ets.insert(@table, {{:key, record.key_hash}, record})
+    :ets.insert(@table, {{:key_id, record.id}, record.key_hash})
+    :ok
+  end
+
+  def apply_remote_key_delete(key_hash, id) do
+    :ets.delete(@table, {:key, key_hash})
+    :ets.delete(@table, {:key_id, id})
+    :ok
+  end
+
+  def hydrate_from_repo do
+    if repo_started?() do
+      hydrate_orgs()
+      hydrate_teams()
+      hydrate_users()
+      hydrate_keys()
+    end
+
+    :ok
+  end
+
+  defp hydrate_orgs do
+    case AuthQueries.list_organizations([]) do
+      {:ok, rows} ->
+        Enum.each(rows, fn row ->
+          org = normalize_db_row(row)
+          :ets.insert(@table, {{:org, org.id}, org})
+        end)
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp hydrate_teams do
+    case AuthQueries.list_teams([]) do
+      {:ok, rows} ->
+        Enum.each(rows, fn row ->
+          team = normalize_db_row(row)
+          :ets.insert(@table, {{:team, team.id}, team})
+        end)
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp hydrate_users do
+    case AuthQueries.list_users([]) do
+      {:ok, rows} ->
+        Enum.each(rows, fn row ->
+          user = normalize_db_row(row)
+          :ets.insert(@table, {{:user, user.id}, user})
+        end)
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp hydrate_keys do
+    case AuthQueries.list_api_keys([]) do
+      {:ok, rows} ->
+        Enum.each(rows, fn row ->
+          record = row |> normalize_db_row() |> Map.put(:type, :virtual_key)
+          :ets.insert(@table, {{:key, record.key_hash}, record})
+          :ets.insert(@table, {{:key_id, record.id}, record.key_hash})
+        end)
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp normalize_db_row(row) do
+    row
+    |> Map.new(fn
+      {k, %Decimal{} = d} ->
+        {k, Decimal.to_float(d)}
+
+      {k, <<_::128>> = bin} when k in [:id, :organization_id, :team_id, :user_id] ->
+        {k, Ecto.UUID.load!(bin)}
+
+      {k, v} ->
+        {k, v}
+    end)
   end
 
   def list_keys do
@@ -268,7 +360,7 @@ defmodule Warn.Auth do
         if repo_started?() do
           case AuthQueries.find_api_key_by_hash(key_hash: hash) do
             {:ok, [row | _]} ->
-              record = Map.put(row, :type, :virtual_key)
+              record = row |> normalize_db_row() |> Map.put(:type, :virtual_key)
               :ets.insert(@table, {{:key, hash}, record})
               {:ok, record}
 

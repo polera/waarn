@@ -30,6 +30,7 @@ build-image:
 	$(CONTAINER_TOOL) build -t warn:local .
 
 up:
+	mkdir -p .data/postgres
 	$(COMPOSE_TOOL) -f compose.yaml up --build
 
 down:

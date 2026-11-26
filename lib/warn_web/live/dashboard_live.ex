@@ -1,13 +1,14 @@
 defmodule WarnWeb.DashboardLive do
   use Phoenix.LiveView
 
-  alias Warn.{Config, SpendLogger}
+  alias Warn.{Cluster, Config, SpendLogger}
   alias Warn.Router.DeploymentTracker
 
   @impl true
   def mount(_params, _session, socket) do
     if connected?(socket) do
       Phoenix.PubSub.subscribe(Warn.PubSub, "warn:spend")
+      Phoenix.PubSub.subscribe(Warn.PubSub, "warn:cluster_ui")
     end
 
     {:ok, load_dashboard(socket)}
@@ -16,6 +17,11 @@ defmodule WarnWeb.DashboardLive do
   @impl true
   def handle_info({:spend_logged, _entry}, socket) do
     {:noreply, load_dashboard(socket)}
+  end
+
+  @impl true
+  def handle_info({:cluster_nodes_changed, nodes}, socket) do
+    {:noreply, assign(socket, cluster_nodes: nodes)}
   end
 
   @impl true
@@ -44,7 +50,20 @@ defmodule WarnWeb.DashboardLive do
           <div class="kpi-label">Deployments</div>
           <div class="kpi-value"><%= @healthy_count %> / <%= @total_deployments %></div>
         </div>
+        <div class="card kpi">
+          <div class="kpi-label">Cluster Nodes</div>
+          <div class="kpi-value"><%= length(@cluster_nodes) %></div>
+        </div>
       </div>
+
+      <section class="card">
+        <h2>BEAM Cluster</h2>
+        <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+          <%= for node <- @cluster_nodes do %>
+            <span class="pill pill-ok mono"><%= node %></span>
+          <% end %>
+        </div>
+      </section>
 
       <section class="card">
         <h2>Recent Requests</h2>
@@ -92,7 +111,8 @@ defmodule WarnWeb.DashboardLive do
       summary: SpendLogger.summary(),
       recent_logs: SpendLogger.list_recent(25),
       total_deployments: length(deployments),
-      healthy_count: length(deployments) - cooled
+      healthy_count: length(deployments) - cooled,
+      cluster_nodes: Cluster.nodes()
     )
   end
 end

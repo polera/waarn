@@ -40,6 +40,16 @@ defmodule Warn.Router.DeploymentTracker do
   end
 
   def record_failure(deployment_id, failure_threshold, cooldown_time_ms) do
+    apply_remote_failure(deployment_id, failure_threshold, cooldown_time_ms)
+
+    Warn.Cluster.broadcast(
+      {:deployment_failure, deployment_id, failure_threshold, cooldown_time_ms}
+    )
+
+    :ok
+  end
+
+  def apply_remote_failure(deployment_id, failure_threshold, cooldown_time_ms) do
     current =
       case :ets.lookup(@table, {:stats, deployment_id}) do
         [{_, stats}] -> stats
@@ -90,6 +100,12 @@ defmodule Warn.Router.DeploymentTracker do
   end
 
   def clear_cooldown(deployment_id) do
+    apply_remote_clear(deployment_id)
+    Warn.Cluster.broadcast({:deployment_clear_cooldown, deployment_id})
+    :ok
+  end
+
+  def apply_remote_clear(deployment_id) do
     case :ets.lookup(@table, {:stats, deployment_id}) do
       [{_, stats}] ->
         :ets.insert(
