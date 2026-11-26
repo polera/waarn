@@ -26,6 +26,8 @@ defmodule Warn.MixProject do
   defp deps do
     [
       {:phoenix, "~> 1.7"},
+      {:phoenix_html, "~> 4.1"},
+      {:phoenix_live_view, "~> 1.0"},
       {:bandit, "~> 1.6"},
       {:jason, "~> 1.4"},
       {:open_api_spex, "~> 3.21"},
@@ -39,7 +41,8 @@ defmodule Warn.MixProject do
       {:yaml_elixir, "~> 2.11"},
       {:telemetry_metrics, "~> 1.1"},
       {:telemetry_metrics_prometheus_core, "~> 1.2"},
-      {:bypass, "~> 2.1", only: :test}
+      {:bypass, "~> 2.1", only: :test},
+      {:lazy_html, ">= 0.1.0", only: :test}
     ]
   end
 

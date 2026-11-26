@@ -87,7 +87,7 @@ defmodule WarnWeb.CacheGuardrailTraceTest do
 
     assert json_response(bypassed, 200)["id"] == "chatcmpl-fresh"
 
-    metrics = Plug.Test.conn(:get, "/metrics") |> WarnWeb.OpsRouter.call([])
+    metrics = Plug.Test.conn(:get, "/metrics") |> WarnWeb.OpsEndpoint.call([])
     assert metrics.resp_body =~ "warn_cache_access_count"
     assert metrics.resp_body =~ "warn_tokens_total"
   end
@@ -104,7 +104,7 @@ defmodule WarnWeb.CacheGuardrailTraceTest do
 
     assert %{"error" => %{"type" => "guardrail_blocked"}} = json_response(resp, 400)
 
-    metrics = Plug.Test.conn(:get, "/metrics") |> WarnWeb.OpsRouter.call([])
+    metrics = Plug.Test.conn(:get, "/metrics") |> WarnWeb.OpsEndpoint.call([])
     assert metrics.resp_body =~ "warn_guardrail_blocked_count"
   end
 

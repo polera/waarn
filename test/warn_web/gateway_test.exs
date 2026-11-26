@@ -39,7 +39,7 @@ defmodule WarnWeb.GatewayTest do
     assert get(conn, "/metrics").status == 404
     assert get(build_conn(), "/swaggerui").status == 404
 
-    openapi_conn = Plug.Test.conn(:get, "/api/openapi") |> WarnWeb.OpsRouter.call([])
+    openapi_conn = Plug.Test.conn(:get, "/api/openapi") |> WarnWeb.OpsEndpoint.call([])
     spec = Jason.decode!(openapi_conn.resp_body)
 
     assert openapi_conn.status == 200
@@ -50,7 +50,7 @@ defmodule WarnWeb.GatewayTest do
     assert Map.has_key?(spec["paths"], "/v1/responses")
     assert Map.has_key?(spec["paths"], "/v1/messages")
 
-    swagger_conn = Plug.Test.conn(:get, "/swaggerui") |> WarnWeb.OpsRouter.call([])
+    swagger_conn = Plug.Test.conn(:get, "/swaggerui") |> WarnWeb.OpsEndpoint.call([])
     assert swagger_conn.status == 200
     assert swagger_conn.resp_body =~ "/api/openapi"
   end
@@ -112,7 +112,7 @@ defmodule WarnWeb.GatewayTest do
     assert body["model"] == "vertex-alias"
     assert get_in(body, ["choices", Access.at(0), "message", "content"]) == "from vertex"
 
-    metrics_conn = Plug.Test.conn(:get, "/metrics") |> WarnWeb.OpsRouter.call([])
+    metrics_conn = Plug.Test.conn(:get, "/metrics") |> WarnWeb.OpsEndpoint.call([])
     assert metrics_conn.status == 200
     assert metrics_conn.resp_body =~ "warn_request_count"
   end

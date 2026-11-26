@@ -5,10 +5,6 @@ if config_env() != :test do
   ops_port = String.to_integer(System.get_env("OPS_PORT") || "4001")
   host = System.get_env("PHX_HOST") || "localhost"
 
-  config :warn,
-    ops_server: true,
-    ops_port: ops_port
-
   secret_key_base =
     System.get_env("SECRET_KEY_BASE") ||
       "warn_local_dev_secret_key_base_change_in_production_64_bytes_minimum_value"
@@ -17,6 +13,12 @@ if config_env() != :test do
     url: [host: host, port: port],
     http: [ip: {0, 0, 0, 0}, port: port],
     secret_key_base: secret_key_base
+
+  config :warn, WarnWeb.OpsEndpoint,
+    url: [host: host, port: ops_port],
+    http: [ip: {0, 0, 0, 0}, port: ops_port],
+    secret_key_base: secret_key_base,
+    check_origin: false
 
   if config_path = System.get_env("WARN_CONFIG_PATH") do
     config :warn, config_path: config_path

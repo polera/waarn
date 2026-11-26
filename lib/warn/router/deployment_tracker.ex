@@ -88,4 +88,19 @@ defmodule Warn.Router.DeploymentTracker do
     :ets.delete_all_objects(@table)
     :ok
   end
+
+  def clear_cooldown(deployment_id) do
+    case :ets.lookup(@table, {:stats, deployment_id}) do
+      [{_, stats}] ->
+        :ets.insert(
+          @table,
+          {{:stats, deployment_id}, %{stats | failures: 0, cooldown_until: nil}}
+        )
+
+      [] ->
+        :ok
+    end
+
+    :ok
+  end
 end

@@ -90,6 +90,12 @@ defmodule Warn.Config do
     |> Enum.map(fn {_name, [first | _]} -> first end)
   end
 
+  def list_all_deployments do
+    :persistent_term.get(@models_key, %{})
+    |> Map.values()
+    |> List.flatten()
+  end
+
   def fetch_deployments(model_name) when is_binary(model_name) do
     case Map.fetch(:persistent_term.get(@models_key, %{}), model_name) do
       {:ok, [_ | _] = deployments} -> {:ok, deployments}

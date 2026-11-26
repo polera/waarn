@@ -14,6 +14,16 @@ config :warn, WarnWeb.Endpoint,
   ],
   pubsub_server: Warn.PubSub
 
+config :warn, WarnWeb.OpsEndpoint,
+  url: [host: "localhost"],
+  adapter: Bandit.PhoenixAdapter,
+  render_errors: [
+    formats: [json: WarnWeb.ErrorJSON],
+    layout: false
+  ],
+  pubsub_server: Warn.PubSub,
+  live_view: [signing_salt: "warn_lv_salt"]
+
 config :phoenix, :json_library, Jason
 
 config :logger, :console,

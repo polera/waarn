@@ -1,35 +1,55 @@
 defmodule WarnWeb.OpsRouter do
-  use Plug.Router
+  use Phoenix.Router
+  import Phoenix.LiveView.Router
 
-  plug :match
-  plug :dispatch
-
-  get "/health" do
-    conn
-    |> put_resp_content_type("application/json")
-    |> send_resp(200, Jason.encode!(%{status: "ok"}))
+  pipeline :browser do
+    plug :accepts, ["html"]
+    plug :fetch_session
+    plug :fetch_live_flash
+    plug :put_root_layout, html: {WarnWeb.Layouts, :root}
+    plug :protect_from_forgery
+    plug :put_secure_browser_headers
   end
 
-  get "/metrics" do
-    conn
-    |> put_resp_content_type("text/plain; version=0.0.4; charset=utf-8")
-    |> send_resp(200, Warn.Telemetry.scrape())
+  pipeline :ops_api do
+    plug :accepts, ["json"]
+    plug OpenApiSpex.Plug.PutApiSpec, module: WarnWeb.ApiSpec
   end
 
-  get "/api/openapi" do
-    conn
-    |> OpenApiSpex.Plug.PutApiSpec.call(OpenApiSpex.Plug.PutApiSpec.init(module: WarnWeb.ApiSpec))
-    |> OpenApiSpex.Plug.RenderSpec.call(OpenApiSpex.Plug.RenderSpec.init([]))
+  pipeline :swagger_ui do
+    plug :accepts, ["html"]
   end
 
-  get "/swaggerui" do
-    OpenApiSpex.Plug.SwaggerUI.call(
-      conn,
-      OpenApiSpex.Plug.SwaggerUI.init(path: "/api/openapi")
-    )
+  scope "/" do
+    pipe_through :ops_api
+
+    get "/health", WarnWeb.HealthController, :index
+    get "/metrics", WarnWeb.OpsMetricsController, :index
+    get "/api/openapi", OpenApiSpex.Plug.RenderSpec, []
   end
 
-  match _ do
-    send_resp(conn, 404, "not found")
+  scope "/" do
+    pipe_through :swagger_ui
+
+    get "/swaggerui", OpenApiSpex.Plug.SwaggerUI, path: "/api/openapi"
+  end
+
+  scope "/", WarnWeb do
+    pipe_through :browser
+
+    get "/login", SessionController, :new
+    post "/login", SessionController, :create
+    post "/logout", SessionController, :delete
+
+    live_session :admin,
+      on_mount: [{WarnWeb.AdminAuth, :ensure_authenticated}],
+      layout: {WarnWeb.Layouts, :app} do
+      live "/", DashboardLive, :index
+      live "/models", ModelsLive, :index
+      live "/keys", KeysLive, :index
+      live "/access", AccessLive, :index
+      live "/usage", UsageLive, :index
+      live "/settings", SettingsLive, :index
+    end
   end
 end

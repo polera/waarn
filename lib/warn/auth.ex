@@ -161,6 +161,12 @@ defmodule Warn.Auth do
     end
   end
 
+  def list_keys do
+    :ets.match_object(@table, {{:key, :_}, :_})
+    |> Enum.map(fn {_, record} -> record end)
+    |> Enum.sort_by(& &1.inserted_at, {:desc, DateTime})
+  end
+
   def create_organization(params) do
     now = DateTime.utc_now()
 

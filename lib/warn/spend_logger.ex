@@ -21,6 +21,7 @@ defmodule Warn.SpendLogger do
   def log(entry) when is_map(entry) do
     seq = System.unique_integer([:monotonic, :positive])
     :ets.insert(@table, {seq, entry})
+    Phoenix.PubSub.broadcast(Warn.PubSub, "warn:spend", {:spend_logged, entry})
     GenServer.cast(__MODULE__, {:enqueue, entry})
   end
 

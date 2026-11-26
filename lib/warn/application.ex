@@ -19,21 +19,12 @@ defmodule Warn.Application do
         redis_children() ++
         repo_children() ++
         [
-          WarnWeb.Endpoint
-        ] ++
-        ops_children()
+          WarnWeb.Endpoint,
+          WarnWeb.OpsEndpoint
+        ]
 
     opts = [strategy: :one_for_one, name: Warn.Supervisor]
     Supervisor.start_link(children, opts)
-  end
-
-  defp ops_children do
-    if Application.get_env(:warn, :ops_server, false) do
-      port = Application.get_env(:warn, :ops_port, 4001)
-      [{Bandit, plug: WarnWeb.OpsRouter, ip: {0, 0, 0, 0}, port: port}]
-    else
-      []
-    end
   end
 
   defp redis_children do
