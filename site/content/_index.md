@@ -13,6 +13,7 @@ Route OpenAI-compatible traffic across **OpenAI**, **GCP Vertex AI**, **Anthropi
 ## Routing & Reliability
 
 - Virtual model groups with round-robin, weighted, and least-latency routing
+- **Jev (`System One`)** pre-routing classification (`choice` model tiering + parallel `noul` guardrails with fail-open fallback, caching, and circuit-breaker cooldowns)
 - Automatic retries, cross-model fallback chains, and ETS-backed circuit-breaker cooldowns
 - Native **BEAM clustering** (`libcluster` + `Phoenix.PubSub`) syncing cooldowns, virtual key revocations, budgets, and runtime settings across nodes
 
