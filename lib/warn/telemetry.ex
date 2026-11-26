@@ -57,6 +57,18 @@ defmodule Warn.Telemetry do
         event_name: [:warn, :budget, :recorded],
         measurement: :spend_microusd,
         tags: [:provider, :model]
+      ),
+      counter("warn.classifier.request.count",
+        event_name: [:warn, :classifier, :stop],
+        measurement: :count,
+        tags: [:route, :label, :routed_model, :status]
+      ),
+      distribution("warn.classifier.duration.milliseconds",
+        event_name: [:warn, :classifier, :stop],
+        measurement: :duration,
+        unit: {:native, :millisecond},
+        tags: [:route, :label, :status],
+        reporter_options: [buckets: [25, 50, 100, 200, 350, 500, 750, 1000, 2000]]
       )
     ]
   end

@@ -12,7 +12,8 @@ defmodule Warn.Budget.Pricing do
     "claude-3-5-sonnet" => {3.00, 15.00},
     "claude-3-5-haiku" => {0.80, 4.00},
     "anthropic.claude-3-5-sonnet" => {3.00, 15.00},
-    "amazon.titan-embed-text" => {0.02, 0.0}
+    "amazon.titan-embed-text" => {0.02, 0.0},
+    "jev" => {0.042, 0.0}
   }
 
   def calculate_usd(model, prompt_tokens, completion_tokens) do

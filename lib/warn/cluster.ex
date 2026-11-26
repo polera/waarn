@@ -85,5 +85,9 @@ defmodule Warn.Cluster do
     Config.apply_remote_guardrails(guardrails)
   end
 
+  defp apply_event({:classifier_settings, settings}) do
+    Config.apply_remote_classifier_settings(settings)
+  end
+
   defp apply_event(_), do: :ok
 end
