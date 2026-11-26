@@ -50,6 +50,26 @@ defmodule WarnWeb.SettingsLive do
   end
 
   @impl true
+  def handle_event("save_classifier", params, socket) do
+    current = Config.classifier_settings()
+
+    timeout =
+      case Integer.parse(to_string(params["timeout_ms"] || "750")) do
+        {n, _} when n > 0 -> n
+        _ -> 750
+      end
+
+    Config.put_classifier_settings(%{
+      current
+      | enabled: params["enabled"] == "true",
+        model: String.trim(params["model"] || current.model),
+        timeout_ms: timeout
+    })
+
+    {:noreply, socket |> assign(notice: "Jev classifier settings updated") |> reload()}
+  end
+
+  @impl true
   def render(assigns) do
     ~H"""
     <div class="page">
@@ -93,6 +113,22 @@ defmodule WarnWeb.SettingsLive do
             <button type="submit" class="btn btn-primary">Save Guardrails</button>
           </form>
         </section>
+
+        <section class="card">
+          <h2>Jev Classifier Router</h2>
+          <form phx-submit="save_classifier">
+            <label>Enabled</label>
+            <select name="enabled">
+              <option value="true" selected={@classifier.enabled}>Enabled</option>
+              <option value="false" selected={!@classifier.enabled}>Disabled</option>
+            </select>
+            <label>Jev Model</label>
+            <input name="model" value={@classifier.model} />
+            <label>Timeout (ms)</label>
+            <input name="timeout_ms" type="number" value={@classifier.timeout_ms} />
+            <button type="submit" class="btn btn-primary">Save Classifier</button>
+          </form>
+        </section>
       </div>
     </div>
     """
@@ -111,6 +147,7 @@ defmodule WarnWeb.SettingsLive do
 
     assign(socket,
       cache: Config.cache_settings(),
+      classifier: Config.classifier_settings(),
       max_tokens_limit: max_tokens_limit,
       pii_enabled: pii_enabled
     )

@@ -1,11 +1,14 @@
 defmodule Warn.Router do
-  alias Warn.{Cache, Config, Guardrail}
+  alias Warn.{Cache, Classifier, Config, Guardrail}
   alias Warn.Provider.{Anthropic, Bedrock, OpenAI, Vertex}
   alias Warn.Router.{Balancer, DeploymentTracker}
 
   def chat_completion(params, opts \\ []) do
-    with {:ok, checked_params} <- Guardrail.run_pre(params) do
-      case Cache.get(:chat_completions, checked_params, opts) do
+    with {:ok, checked_params} <- Guardrail.run_pre(params),
+         {:ok, routed_params, classifier_meta} <- Classifier.resolve_model(checked_params, opts) do
+      Process.put(:warn_classifier_meta, classifier_meta)
+
+      case Cache.get(:chat_completions, routed_params, opts) do
         {:hit, cached} ->
           Process.put(:warn_cache_status, "HIT")
           {:ok, cached}
@@ -14,11 +17,11 @@ defmodule Warn.Router do
           Process.put(:warn_cache_status, if(cache_state == :miss, do: "MISS", else: nil))
 
           with {:ok, resp} <-
-                 dispatch(checked_params, :chat_completions, opts, fn mod, deployment ->
-                   mod.chat_completion(deployment, checked_params)
+                 dispatch(routed_params, :chat_completions, opts, fn mod, deployment ->
+                   mod.chat_completion(deployment, routed_params)
                  end),
                {:ok, final_resp} <- Guardrail.run_post(resp) do
-            Cache.put(:chat_completions, checked_params, final_resp, opts)
+            Cache.put(:chat_completions, routed_params, final_resp, opts)
             {:ok, final_resp}
           end
       end
@@ -26,9 +29,12 @@ defmodule Warn.Router do
   end
 
   def chat_completion_stream(params, acc, on_chunk, opts \\ []) when is_function(on_chunk, 2) do
-    with {:ok, checked_params} <- Guardrail.run_pre(params) do
-      dispatch(checked_params, :chat_completions_stream, opts, fn mod, deployment ->
-        mod.chat_completion_stream(deployment, checked_params, acc, on_chunk)
+    with {:ok, checked_params} <- Guardrail.run_pre(params),
+         {:ok, routed_params, classifier_meta} <- Classifier.resolve_model(checked_params, opts) do
+      Process.put(:warn_classifier_meta, classifier_meta)
+
+      dispatch(routed_params, :chat_completions_stream, opts, fn mod, deployment ->
+        mod.chat_completion_stream(deployment, routed_params, acc, on_chunk)
       end)
     end
   end
@@ -56,6 +62,10 @@ defmodule Warn.Router do
 
   def last_cache_status do
     Process.delete(:warn_cache_status)
+  end
+
+  def last_classifier_meta do
+    Process.delete(:warn_classifier_meta)
   end
 
   def image_generation(params, opts \\ []) do

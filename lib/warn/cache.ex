@@ -89,6 +89,15 @@ defmodule Warn.Cache do
     :ok
   end
 
+  def get_raw(key) when is_binary(key) do
+    fetch_raw(key)
+  end
+
+  def put_raw(key, value, ttl) when is_binary(key) and is_integer(ttl) and ttl > 0 do
+    store_raw(key, value, ttl)
+    :ok
+  end
+
   defp fetch_raw(key) do
     case Process.whereis(Warn.Valkey) do
       nil ->

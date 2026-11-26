@@ -8,7 +8,12 @@ defmodule WarnWeb.ModelsLive do
   def mount(_params, _session, socket) do
     {:ok,
      socket
-     |> assign(active_tab: :models, playground_output: nil, playground_error: nil)
+     |> assign(
+       active_tab: :models,
+       playground_output: nil,
+       playground_meta: nil,
+       playground_error: nil
+     )
      |> reload()}
   end
 
@@ -28,11 +33,24 @@ defmodule WarnWeb.ModelsLive do
     case Warn.Router.chat_completion(params) do
       {:ok, resp} ->
         content = get_in(resp, ["choices", Access.at(0), "message", "content"]) || inspect(resp)
-        {:noreply, assign(socket, playground_output: content, playground_error: nil) |> reload()}
+        meta = Warn.Router.last_classifier_meta()
+
+        {:noreply,
+         assign(socket,
+           playground_output: content,
+           playground_meta: meta,
+           playground_error: nil
+         )
+         |> reload()}
 
       {:error, reason} ->
         {:noreply,
-         assign(socket, playground_output: nil, playground_error: inspect(reason)) |> reload()}
+         assign(socket,
+           playground_output: nil,
+           playground_meta: nil,
+           playground_error: inspect(reason)
+         )
+         |> reload()}
     end
   end
 
@@ -99,6 +117,11 @@ defmodule WarnWeb.ModelsLive do
         <%= if @playground_output do %>
           <div class="card" style="margin-top: 1rem;">
             <strong>Response</strong>
+            <%= if @playground_meta do %>
+              <div class="muted mono" style="margin: 0.25rem 0;">
+                routed: <%= @playground_meta.routed_model %> &middot; label: <%= @playground_meta.label %> &middot; confidence: <%= Float.round(@playground_meta.confidence, 3) %>
+              </div>
+            <% end %>
             <pre class="mono" style="white-space: pre-wrap;"><%= @playground_output %></pre>
           </div>
         <% end %>

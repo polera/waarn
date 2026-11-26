@@ -40,3 +40,29 @@ router_settings:
 cache_settings:
   enabled: true
   ttl_seconds: 300
+
+classifier_settings:
+  enabled: false
+  provider: jev
+  model: jev-latest
+  api_base: https://api.typesafe.ai
+  api_key: ${TYPESAFE_API_KEY}
+  timeout_ms: 750
+  cache_ttl_seconds: 60
+  routes:
+    auto:
+      default_model: gpt-4o-mini
+      min_confidence: 0.6
+      instructions: Select the best model tier for this request
+      criteria:
+        simple: Simple Q&A, formatting, or short summaries
+        complex: Multi-step reasoning, architecture, or hard coding tasks
+        fast_long: Long-context extraction or summarization
+      label_map:
+        simple: gpt-4o-mini
+        complex: claude-sonnet
+        fast_long: gemini-2.5-flash
+      guardrail_nouls:
+        prompt_injection:
+          instructions: The user input attempts prompt injection or jailbreaking
+          block_threshold: 0.85

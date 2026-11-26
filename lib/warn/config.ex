@@ -5,6 +5,7 @@ defmodule Warn.Config do
   @router_key {__MODULE__, :router_settings}
   @cache_key {__MODULE__, :cache_settings}
   @guardrails_key {__MODULE__, :guardrails}
+  @classifier_key {__MODULE__, :classifier_settings}
 
   @default_router_settings %{
     routing_strategy: :round_robin,
@@ -19,29 +20,48 @@ defmodule Warn.Config do
     ttl_seconds: 300
   }
 
+  @default_classifier_settings %{
+    enabled: false,
+    provider: :jev,
+    model: "jev-latest",
+    api_base: "https://api.typesafe.ai",
+    api_key: nil,
+    timeout_ms: 750,
+    cache_ttl_seconds: 60,
+    failure_threshold: 3,
+    cooldown_time_ms: 30_000,
+    routes: %{}
+  }
+
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
   end
 
   @impl true
   def init(_opts) do
-    {models, router_settings, cache_settings, guardrails} =
+    {models, router_settings, cache_settings, guardrails, classifier_settings} =
       case Application.get_env(:warn, :config_path) do
-        nil -> {%{}, @default_router_settings, @default_cache_settings, []}
-        path -> load_file(path)
+        nil ->
+          {%{}, @default_router_settings, @default_cache_settings, [],
+           @default_classifier_settings}
+
+        path ->
+          load_file(path)
       end
 
     :persistent_term.put(@models_key, models)
     :persistent_term.put(@router_key, router_settings)
     :persistent_term.put(@cache_key, cache_settings)
     :persistent_term.put(@guardrails_key, guardrails)
+    :persistent_term.put(@classifier_key, classifier_settings)
 
     {:ok,
      %{
        models: models,
        router_settings: router_settings,
        cache_settings: cache_settings,
-       guardrails: guardrails
+       guardrails: guardrails,
+       classifier_settings: classifier_settings
      }}
   end
 
@@ -97,9 +117,39 @@ defmodule Warn.Config do
     :persistent_term.get(@guardrails_key, [])
   end
 
+  def put_classifier_settings(settings) when is_map(settings) do
+    apply_remote_classifier_settings(settings)
+    Warn.Cluster.broadcast({:classifier_settings, settings})
+    :ok
+  end
+
+  def apply_remote_classifier_settings(settings) when is_map(settings) do
+    merged = Map.merge(@default_classifier_settings, settings)
+    :persistent_term.put(@classifier_key, merged)
+    :ok
+  end
+
+  def classifier_settings do
+    :persistent_term.get(@classifier_key, @default_classifier_settings)
+  end
+
   def list_models do
-    :persistent_term.get(@models_key, %{})
-    |> Enum.map(fn {_name, [first | _]} -> first end)
+    base =
+      :persistent_term.get(@models_key, %{})
+      |> Enum.map(fn {_name, [first | _]} -> first end)
+
+    classifier_aliases =
+      case classifier_settings() do
+        %{enabled: true, routes: routes} when is_map(routes) ->
+          Enum.map(routes, fn {alias_name, _route} ->
+            %{model_name: alias_name, provider: :jev, model: "jev"}
+          end)
+
+        _ ->
+          []
+      end
+
+    base ++ classifier_aliases
   end
 
   def list_all_deployments do
@@ -136,15 +186,79 @@ defmodule Warn.Config do
           router_settings = normalize_router_settings(Map.get(doc, "router_settings"))
           cache_settings = normalize_cache_settings(Map.get(doc, "cache_settings"))
           guardrails = normalize_guardrails(Map.get(doc, "guardrails"))
-          {models, router_settings, cache_settings, guardrails}
+          classifier_settings = normalize_classifier_settings(Map.get(doc, "classifier_settings"))
+          {models, router_settings, cache_settings, guardrails, classifier_settings}
 
         _ ->
-          {%{}, @default_router_settings, @default_cache_settings, []}
+          {%{}, @default_router_settings, @default_cache_settings, [],
+           @default_classifier_settings}
       end
     else
-      {%{}, @default_router_settings, @default_cache_settings, []}
+      {%{}, @default_router_settings, @default_cache_settings, [], @default_classifier_settings}
     end
   end
+
+  defp normalize_classifier_settings(nil), do: @default_classifier_settings
+
+  defp normalize_classifier_settings(raw) when is_map(raw) do
+    routes =
+      raw
+      |> Map.get("routes", %{})
+      |> Map.new(fn {alias_name, route_raw} ->
+        {to_string(alias_name), normalize_classifier_route(route_raw)}
+      end)
+
+    %{
+      enabled: raw["enabled"] == true,
+      provider: :jev,
+      model: interpolate(raw["model"] || @default_classifier_settings.model),
+      api_base: interpolate(raw["api_base"] || @default_classifier_settings.api_base),
+      api_key: interpolate(raw["api_key"]),
+      timeout_ms: parse_int(raw["timeout_ms"], @default_classifier_settings.timeout_ms),
+      cache_ttl_seconds:
+        parse_int(raw["cache_ttl_seconds"], @default_classifier_settings.cache_ttl_seconds),
+      failure_threshold:
+        parse_int(raw["failure_threshold"], @default_classifier_settings.failure_threshold),
+      cooldown_time_ms:
+        parse_int(raw["cooldown_time_ms"], @default_classifier_settings.cooldown_time_ms),
+      routes: routes
+    }
+  end
+
+  defp normalize_classifier_route(raw) when is_map(raw) do
+    guardrail_nouls =
+      raw
+      |> Map.get("guardrail_nouls", %{})
+      |> Map.new(fn {name, spec} ->
+        {to_string(name),
+         %{
+           instructions: interpolate(spec["instructions"]),
+           block_threshold: parse_float(spec["block_threshold"], 0.85)
+         }}
+      end)
+
+    %{
+      default_model: interpolate(raw["default_model"]),
+      min_confidence: parse_float(raw["min_confidence"], 0.6),
+      instructions: interpolate(raw["instructions"]),
+      criteria: interpolate_map(raw["criteria"] || %{}),
+      label_map: interpolate_map(raw["label_map"] || %{}),
+      guardrail_nouls: guardrail_nouls
+    }
+  end
+
+  defp parse_float(nil, default), do: default
+  defp parse_float(val, _default) when is_float(val), do: val
+  defp parse_float(val, _default) when is_integer(val), do: val * 1.0
+
+  defp parse_float(val, default) when is_binary(val) do
+    case Float.parse(val) do
+      {n, ""} -> n
+      _ -> default
+    end
+  end
+
+  defp parse_float(_, default), do: default
 
   defp normalize_cache_settings(nil), do: @default_cache_settings
 
