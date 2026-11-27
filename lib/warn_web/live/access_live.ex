@@ -19,8 +19,13 @@ defmodule WarnWeb.AccessLive do
 
   @impl true
   def handle_event("create_org", params, socket) do
-    {:ok, org} = Auth.create_organization(params)
-    {:noreply, socket |> assign(notice: "Organization #{org.name} created") |> reload()}
+    case Auth.create_organization(params) do
+      {:ok, org} ->
+        {:noreply, socket |> assign(notice: "Organization #{org.name} created") |> reload()}
+
+      {:error, reason} ->
+        {:noreply, assign(socket, notice: format_error(reason))}
+    end
   end
 
   @impl true
@@ -45,6 +50,9 @@ defmodule WarnWeb.AccessLive do
       {:error, :not_found} ->
         {:noreply,
          socket |> assign(editing_org: nil, notice: "Organization not found") |> reload()}
+
+      {:error, reason} ->
+        {:noreply, assign(socket, notice: format_error(reason))}
     end
   end
 
@@ -65,8 +73,13 @@ defmodule WarnWeb.AccessLive do
 
   @impl true
   def handle_event("create_team", params, socket) do
-    {:ok, team} = Auth.create_team(params)
-    {:noreply, socket |> assign(notice: "Team #{team.name} created") |> reload()}
+    case Auth.create_team(params) do
+      {:ok, team} ->
+        {:noreply, socket |> assign(notice: "Team #{team.name} created") |> reload()}
+
+      {:error, reason} ->
+        {:noreply, assign(socket, notice: format_error(reason))}
+    end
   end
 
   @impl true
@@ -90,6 +103,9 @@ defmodule WarnWeb.AccessLive do
 
       {:error, :not_found} ->
         {:noreply, socket |> assign(editing_team: nil, notice: "Team not found") |> reload()}
+
+      {:error, reason} ->
+        {:noreply, assign(socket, notice: format_error(reason))}
     end
   end
 
@@ -110,8 +126,13 @@ defmodule WarnWeb.AccessLive do
 
   @impl true
   def handle_event("create_user", params, socket) do
-    {:ok, user} = Auth.create_user(params)
-    {:noreply, socket |> assign(notice: "User #{user.email} created") |> reload()}
+    case Auth.create_user(params) do
+      {:ok, user} ->
+        {:noreply, socket |> assign(notice: "User #{user.email} created") |> reload()}
+
+      {:error, reason} ->
+        {:noreply, assign(socket, notice: format_error(reason))}
+    end
   end
 
   @impl true
@@ -135,6 +156,9 @@ defmodule WarnWeb.AccessLive do
 
       {:error, :not_found} ->
         {:noreply, socket |> assign(editing_user: nil, notice: "User not found") |> reload()}
+
+      {:error, reason} ->
+        {:noreply, assign(socket, notice: format_error(reason))}
     end
   end
 
@@ -433,4 +457,10 @@ defmodule WarnWeb.AccessLive do
 
   defp format_budget(nil), do: "∞"
   defp format_budget(val), do: "$" <> :erlang.float_to_binary(val * 1.0, decimals: 2)
+
+  defp format_error(:duplicate_email), do: "User with this email already exists"
+  defp format_error(:invalid_email), do: "Valid email is required"
+  defp format_error(:invalid_budget), do: "Budget must be non-negative"
+  defp format_error(:invalid_limit), do: "Rate limit must be non-negative"
+  defp format_error(_), do: "Unable to save record"
 end

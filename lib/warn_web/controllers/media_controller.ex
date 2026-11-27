@@ -2,6 +2,10 @@ defmodule WarnWeb.MediaController do
   use Phoenix.Controller, formats: [:json]
   use OpenApiSpex.ControllerSpecs
 
+  require Logger
+
+  alias Warn.Security
+
   alias WarnWeb.Schemas.{
     AudioSpeechRequest,
     ErrorResponse,
@@ -35,7 +39,7 @@ defmodule WarnWeb.MediaController do
     case Warn.Router.audio_speech(params, request_opts(conn)) do
       {:ok, binary, content_type} ->
         conn
-        |> put_resp_content_type(content_type)
+        |> put_resp_content_type(Security.sanitize_audio_content_type(content_type))
         |> send_resp(200, binary)
 
       {:error, reason} ->
@@ -77,16 +81,38 @@ defmodule WarnWeb.MediaController do
     |> json(%{error: %{message: "model not found", type: "invalid_request_error"}})
   end
 
+  defp render_error(conn, {:invalid_request, message}) do
+    conn
+    |> put_status(400)
+    |> json(%{error: %{message: message, type: "invalid_request_error"}})
+  end
+
+  defp render_error(conn, {:guardrail_blocked, message}) do
+    conn
+    |> put_status(400)
+    |> json(%{error: %{message: message, type: "guardrail_blocked"}})
+  end
+
   defp render_error(conn, {:upstream_error, status, body}) do
+    Logger.warning("upstream media error status=#{status} body=#{inspect(body)}")
+
+    msg =
+      case body do
+        %{"error" => %{"message" => m}} when is_binary(m) -> m
+        _ -> "upstream provider returned an error"
+      end
+
     conn
     |> put_status(status)
-    |> json(%{error: %{message: inspect(body), type: "upstream_error"}})
+    |> json(%{error: %{message: msg, type: "upstream_error"}})
   end
 
   defp render_error(conn, reason) do
+    Logger.warning("media gateway error: #{inspect(reason)}")
+
     conn
     |> put_status(502)
-    |> json(%{error: %{message: inspect(reason), type: "gateway_error"}})
+    |> json(%{error: %{message: "upstream provider request failed", type: "gateway_error"}})
   end
 
   defp request_opts(conn) do

@@ -1,6 +1,9 @@
 defmodule Warn.Auth do
   use GenServer
 
+  require Logger
+
+  alias Warn.Audit
   alias Warn.Queries.Auth, as: AuthQueries
 
   @table :warn_auth_store
@@ -35,17 +38,32 @@ defmodule Warn.Auth do
     Application.put_env(:warn, :master_key, key)
   end
 
+  def allow_open_dev_mode? do
+    Application.get_env(:warn, :allow_open_dev_mode, false)
+  end
+
   def auth_required? do
     case master_key() do
       key when is_binary(key) and key != "" -> true
-      _ -> false
+      _ -> not allow_open_dev_mode?()
+    end
+  end
+
+  def master_key_fingerprint do
+    case master_key() do
+      key when is_binary(key) and key != "" ->
+        :crypto.hash(:sha256, "master_fp:" <> key) |> Base.encode16(case: :lower)
+
+      _ ->
+        nil
     end
   end
 
   def authenticate(token) when is_binary(token) and token != "" do
+    mk = master_key()
+
     cond do
-      is_binary(master_key()) and master_key() != "" and
-          Plug.Crypto.secure_compare(token, master_key()) ->
+      is_binary(mk) and mk != "" and constant_time_equal?(token, mk) ->
         {:ok,
          %{
            type: :master,
@@ -80,6 +98,7 @@ defmodule Warn.Auth do
     end
   end
 
+  def authorize_model(nil, _model), do: :ok
   def authorize_model(%{type: :master}, _model), do: :ok
   def authorize_model(%{allowed_models: []}, _model), do: :ok
   def authorize_model(%{allowed_models: nil}, _model), do: :ok
@@ -93,35 +112,43 @@ defmodule Warn.Auth do
   end
 
   def generate_key(params \\ %{}) do
-    raw_key = "sk-warn-" <> (:crypto.strong_rand_bytes(24) |> Base.url_encode64(padding: false))
-    key_prefix = String.slice(raw_key, 0, 12)
-    key_hash = hash_key(raw_key)
-    now = DateTime.utc_now()
-    id = Ecto.UUID.generate()
+    with {:ok, max_budget_usd} <- parse_non_neg_float(params["max_budget_usd"]),
+         {:ok, rpm_limit} <- parse_non_neg_int(params["rpm_limit"]),
+         {:ok, tpm_limit} <- parse_non_neg_int(params["tpm_limit"]) do
+      raw_key = "sk-warn-" <> (:crypto.strong_rand_bytes(24) |> Base.url_encode64(padding: false))
+      key_prefix = String.slice(raw_key, 0, 12)
+      key_hash = hash_key(raw_key)
+      now = DateTime.utc_now()
+      id = Ecto.UUID.generate()
 
-    record = %{
-      id: id,
-      type: :virtual_key,
-      key_prefix: key_prefix,
-      key_hash: key_hash,
-      organization_id: params["organization_id"],
-      team_id: params["team_id"],
-      user_id: params["user_id"],
-      allowed_models: List.wrap(params["allowed_models"] || []),
-      max_budget_usd: parse_float(params["max_budget_usd"]),
-      rpm_limit: parse_int(params["rpm_limit"]),
-      tpm_limit: parse_int(params["tpm_limit"]),
-      expires_at: parse_datetime(params["expires_at"]),
-      inserted_at: now,
-      updated_at: now
-    }
+      record = %{
+        id: id,
+        type: :virtual_key,
+        key_prefix: key_prefix,
+        key_hash: key_hash,
+        organization_id: blank_to_nil(params["organization_id"]),
+        team_id: blank_to_nil(params["team_id"]),
+        user_id: blank_to_nil(params["user_id"]),
+        allowed_models: List.wrap(params["allowed_models"] || []),
+        max_budget_usd: max_budget_usd,
+        rpm_limit: rpm_limit,
+        tpm_limit: tpm_limit,
+        expires_at: parse_datetime(params["expires_at"]),
+        inserted_at: now,
+        updated_at: now
+      }
 
-    :ets.insert(@table, {{:key, key_hash}, record})
-    :ets.insert(@table, {{:key_id, id}, key_hash})
-    Warn.Cluster.broadcast({:key_upsert, record})
-    persist_async(fn -> AuthQueries.insert_api_key(dump_uuids(Map.delete(record, :type))) end)
-
-    {:ok, Map.put(record, :key, raw_key)}
+      with :ok <-
+             persist_sync(fn ->
+               AuthQueries.insert_api_key(dump_uuids(Map.delete(record, :type)))
+             end) do
+        :ets.insert(@table, {{:key, key_hash}, record})
+        :ets.insert(@table, {{:key_id, id}, key_hash})
+        Warn.Cluster.broadcast({:key_upsert, record})
+        Audit.log("key.create", %{key_id: id, prefix: key_prefix})
+        {:ok, Map.put(record, :key, raw_key)}
+      end
+    end
   end
 
   def get_key_info(raw_key_or_id) when is_binary(raw_key_or_id) do
@@ -138,31 +165,42 @@ defmodule Warn.Auth do
   end
 
   def update_key(raw_key_or_id, params) do
-    with {:ok, record} <- get_key_info(raw_key_or_id) do
+    with {:ok, record} <- get_key_info(raw_key_or_id),
+         {:ok, max_budget_usd} <-
+           maybe_parse_non_neg_float(params, "max_budget_usd", record.max_budget_usd),
+         {:ok, rpm_limit} <- maybe_parse_non_neg_int(params, "rpm_limit", record.rpm_limit),
+         {:ok, tpm_limit} <- maybe_parse_non_neg_int(params, "tpm_limit", record.tpm_limit) do
       updated =
         record
         |> maybe_update(:organization_id, params, "organization_id", &blank_to_nil/1)
         |> maybe_update(:team_id, params, "team_id", &blank_to_nil/1)
         |> maybe_update(:user_id, params, "user_id", &blank_to_nil/1)
         |> maybe_update(:allowed_models, params, "allowed_models", &List.wrap/1)
-        |> maybe_update(:max_budget_usd, params, "max_budget_usd", &parse_float/1)
-        |> maybe_update(:rpm_limit, params, "rpm_limit", &parse_int/1)
-        |> maybe_update(:tpm_limit, params, "tpm_limit", &parse_int/1)
+        |> Map.put(:max_budget_usd, max_budget_usd)
+        |> Map.put(:rpm_limit, rpm_limit)
+        |> Map.put(:tpm_limit, tpm_limit)
         |> maybe_update(:expires_at, params, "expires_at", &parse_datetime/1)
         |> Map.put(:updated_at, DateTime.utc_now())
 
-      :ets.insert(@table, {{:key, record.key_hash}, updated})
-      Warn.Cluster.broadcast({:key_upsert, updated})
-      persist_async(fn -> AuthQueries.update_api_key(dump_uuids(Map.delete(updated, :type))) end)
-      {:ok, updated}
+      with :ok <-
+             persist_sync(fn ->
+               AuthQueries.update_api_key(dump_uuids(Map.delete(updated, :type)))
+             end) do
+        :ets.insert(@table, {{:key, record.key_hash}, updated})
+        Warn.Cluster.broadcast({:key_upsert, updated})
+        Audit.log("key.update", %{key_id: record.id, prefix: record.key_prefix})
+        {:ok, updated}
+      end
     end
   end
 
   def delete_key(raw_key_or_id) do
-    with {:ok, record} <- get_key_info(raw_key_or_id) do
+    with {:ok, record} <- get_key_info(raw_key_or_id),
+         :ok <-
+           persist_sync(fn -> AuthQueries.delete_api_key_by_hash(key_hash: record.key_hash) end) do
       apply_remote_key_delete(record.key_hash, record.id)
       Warn.Cluster.broadcast({:key_delete, record.key_hash, record.id})
-      persist_async(fn -> AuthQueries.delete_api_key_by_hash(key_hash: record.key_hash) end)
+      Audit.log("key.delete", %{key_id: record.id, prefix: record.key_prefix})
       :ok
     end
   end
@@ -198,8 +236,8 @@ defmodule Warn.Auth do
           :ets.insert(@table, {{:org, org.id}, org})
         end)
 
-      _ ->
-        :ok
+      {:error, reason} ->
+        Logger.error("org hydration failed: #{inspect(reason)}")
     end
   end
 
@@ -211,8 +249,8 @@ defmodule Warn.Auth do
           :ets.insert(@table, {{:team, team.id}, team})
         end)
 
-      _ ->
-        :ok
+      {:error, reason} ->
+        Logger.error("team hydration failed: #{inspect(reason)}")
     end
   end
 
@@ -224,8 +262,8 @@ defmodule Warn.Auth do
           :ets.insert(@table, {{:user, user.id}, user})
         end)
 
-      _ ->
-        :ok
+      {:error, reason} ->
+        Logger.error("user hydration failed: #{inspect(reason)}")
     end
   end
 
@@ -238,8 +276,8 @@ defmodule Warn.Auth do
           :ets.insert(@table, {{:key_id, record.id}, record.key_hash})
         end)
 
-      _ ->
-        :ok
+      {:error, reason} ->
+        Logger.error("api_key hydration failed: #{inspect(reason)}")
     end
   end
 
@@ -264,21 +302,25 @@ defmodule Warn.Auth do
   end
 
   def create_organization(params) do
-    now = DateTime.utc_now()
+    with {:ok, max_budget_usd} <- parse_non_neg_float(params["max_budget_usd"]) do
+      now = DateTime.utc_now()
 
-    org = %{
-      id: Ecto.UUID.generate(),
-      name: params["name"] || "default",
-      max_budget_usd: parse_float(params["max_budget_usd"]),
-      budget_reset_at: parse_datetime(params["budget_reset_at"]),
-      inserted_at: now,
-      updated_at: now
-    }
+      org = %{
+        id: Ecto.UUID.generate(),
+        name: non_empty_string(params["name"], "default"),
+        max_budget_usd: max_budget_usd,
+        budget_reset_at: parse_datetime(params["budget_reset_at"]),
+        inserted_at: now,
+        updated_at: now
+      }
 
-    apply_remote_org_upsert(org)
-    Warn.Cluster.broadcast({:org_upsert, org})
-    persist_async(fn -> AuthQueries.insert_organization(dump_uuids(org)) end)
-    {:ok, org}
+      with :ok <- persist_sync(fn -> AuthQueries.insert_organization(dump_uuids(org)) end) do
+        apply_remote_org_upsert(org)
+        Warn.Cluster.broadcast({:org_upsert, org})
+        Audit.log("org.create", %{org_id: org.id, name: org.name})
+        {:ok, org}
+      end
+    end
   end
 
   def update_organization(id, params) when is_binary(id) do
@@ -287,17 +329,22 @@ defmodule Warn.Auth do
         {:error, :not_found}
 
       org ->
-        updated =
-          org
-          |> maybe_update(:name, params, "name", &non_empty_string(&1, org.name))
-          |> maybe_update(:max_budget_usd, params, "max_budget_usd", &parse_float/1)
-          |> maybe_update(:budget_reset_at, params, "budget_reset_at", &parse_datetime/1)
-          |> Map.put(:updated_at, DateTime.utc_now())
+        with {:ok, max_budget_usd} <-
+               maybe_parse_non_neg_float(params, "max_budget_usd", org.max_budget_usd) do
+          updated =
+            org
+            |> maybe_update(:name, params, "name", &non_empty_string(&1, org.name))
+            |> Map.put(:max_budget_usd, max_budget_usd)
+            |> maybe_update(:budget_reset_at, params, "budget_reset_at", &parse_datetime/1)
+            |> Map.put(:updated_at, DateTime.utc_now())
 
-        apply_remote_org_upsert(updated)
-        Warn.Cluster.broadcast({:org_upsert, updated})
-        persist_async(fn -> AuthQueries.update_organization(dump_uuids(updated)) end)
-        {:ok, updated}
+          with :ok <- persist_sync(fn -> AuthQueries.update_organization(dump_uuids(updated)) end) do
+            apply_remote_org_upsert(updated)
+            Warn.Cluster.broadcast({:org_upsert, updated})
+            Audit.log("org.update", %{org_id: updated.id, name: updated.name})
+            {:ok, updated}
+          end
+        end
     end
   end
 
@@ -306,11 +353,13 @@ defmodule Warn.Auth do
       nil ->
         {:error, :not_found}
 
-      _org ->
-        apply_remote_org_delete(id)
-        Warn.Cluster.broadcast({:org_delete, id})
-        persist_async(fn -> AuthQueries.delete_organization(dump_uuids(%{id: id})) end)
-        :ok
+      org ->
+        with :ok <- persist_sync(fn -> AuthQueries.delete_organization(dump_uuids(%{id: id})) end) do
+          apply_remote_org_delete(id)
+          Warn.Cluster.broadcast({:org_delete, id})
+          Audit.log("org.delete", %{org_id: id, name: org.name})
+          :ok
+        end
     end
   end
 
@@ -352,23 +401,29 @@ defmodule Warn.Auth do
   end
 
   def create_team(params) do
-    now = DateTime.utc_now()
+    with {:ok, max_budget_usd} <- parse_non_neg_float(params["max_budget_usd"]),
+         {:ok, rpm_limit} <- parse_non_neg_int(params["rpm_limit"]),
+         {:ok, tpm_limit} <- parse_non_neg_int(params["tpm_limit"]) do
+      now = DateTime.utc_now()
 
-    team = %{
-      id: Ecto.UUID.generate(),
-      organization_id: blank_to_nil(params["organization_id"]),
-      name: params["name"] || "default",
-      max_budget_usd: parse_float(params["max_budget_usd"]),
-      rpm_limit: parse_int(params["rpm_limit"]),
-      tpm_limit: parse_int(params["tpm_limit"]),
-      inserted_at: now,
-      updated_at: now
-    }
+      team = %{
+        id: Ecto.UUID.generate(),
+        organization_id: blank_to_nil(params["organization_id"]),
+        name: non_empty_string(params["name"], "default"),
+        max_budget_usd: max_budget_usd,
+        rpm_limit: rpm_limit,
+        tpm_limit: tpm_limit,
+        inserted_at: now,
+        updated_at: now
+      }
 
-    apply_remote_team_upsert(team)
-    Warn.Cluster.broadcast({:team_upsert, team})
-    persist_async(fn -> AuthQueries.insert_team(dump_uuids(team)) end)
-    {:ok, team}
+      with :ok <- persist_sync(fn -> AuthQueries.insert_team(dump_uuids(team)) end) do
+        apply_remote_team_upsert(team)
+        Warn.Cluster.broadcast({:team_upsert, team})
+        Audit.log("team.create", %{team_id: team.id, name: team.name})
+        {:ok, team}
+      end
+    end
   end
 
   def update_team(id, params) when is_binary(id) do
@@ -377,19 +432,26 @@ defmodule Warn.Auth do
         {:error, :not_found}
 
       team ->
-        updated =
-          team
-          |> maybe_update(:organization_id, params, "organization_id", &blank_to_nil/1)
-          |> maybe_update(:name, params, "name", &non_empty_string(&1, team.name))
-          |> maybe_update(:max_budget_usd, params, "max_budget_usd", &parse_float/1)
-          |> maybe_update(:rpm_limit, params, "rpm_limit", &parse_int/1)
-          |> maybe_update(:tpm_limit, params, "tpm_limit", &parse_int/1)
-          |> Map.put(:updated_at, DateTime.utc_now())
+        with {:ok, max_budget_usd} <-
+               maybe_parse_non_neg_float(params, "max_budget_usd", team.max_budget_usd),
+             {:ok, rpm_limit} <- maybe_parse_non_neg_int(params, "rpm_limit", team.rpm_limit),
+             {:ok, tpm_limit} <- maybe_parse_non_neg_int(params, "tpm_limit", team.tpm_limit) do
+          updated =
+            team
+            |> maybe_update(:organization_id, params, "organization_id", &blank_to_nil/1)
+            |> maybe_update(:name, params, "name", &non_empty_string(&1, team.name))
+            |> Map.put(:max_budget_usd, max_budget_usd)
+            |> Map.put(:rpm_limit, rpm_limit)
+            |> Map.put(:tpm_limit, tpm_limit)
+            |> Map.put(:updated_at, DateTime.utc_now())
 
-        apply_remote_team_upsert(updated)
-        Warn.Cluster.broadcast({:team_upsert, updated})
-        persist_async(fn -> AuthQueries.update_team(dump_uuids(updated)) end)
-        {:ok, updated}
+          with :ok <- persist_sync(fn -> AuthQueries.update_team(dump_uuids(updated)) end) do
+            apply_remote_team_upsert(updated)
+            Warn.Cluster.broadcast({:team_upsert, updated})
+            Audit.log("team.update", %{team_id: updated.id, name: updated.name})
+            {:ok, updated}
+          end
+        end
     end
   end
 
@@ -398,11 +460,13 @@ defmodule Warn.Auth do
       nil ->
         {:error, :not_found}
 
-      _team ->
-        apply_remote_team_delete(id)
-        Warn.Cluster.broadcast({:team_delete, id})
-        persist_async(fn -> AuthQueries.delete_team(dump_uuids(%{id: id})) end)
-        :ok
+      team ->
+        with :ok <- persist_sync(fn -> AuthQueries.delete_team(dump_uuids(%{id: id})) end) do
+          apply_remote_team_delete(id)
+          Warn.Cluster.broadcast({:team_delete, id})
+          Audit.log("team.delete", %{team_id: id, name: team.name})
+          :ok
+        end
     end
   end
 
@@ -445,22 +509,29 @@ defmodule Warn.Auth do
   end
 
   def create_user(params) do
-    now = DateTime.utc_now()
+    email = String.trim(to_string(params["email"] || ""))
 
-    user = %{
-      id: Ecto.UUID.generate(),
-      team_id: blank_to_nil(params["team_id"]),
-      email: params["email"] || "",
-      role: non_empty_string(params["role"], "member"),
-      max_budget_usd: parse_float(params["max_budget_usd"]),
-      inserted_at: now,
-      updated_at: now
-    }
+    with :ok <- validate_unique_email(email, nil),
+         {:ok, max_budget_usd} <- parse_non_neg_float(params["max_budget_usd"]) do
+      now = DateTime.utc_now()
 
-    apply_remote_user_upsert(user)
-    Warn.Cluster.broadcast({:user_upsert, user})
-    persist_async(fn -> AuthQueries.insert_user(dump_uuids(user)) end)
-    {:ok, user}
+      user = %{
+        id: Ecto.UUID.generate(),
+        team_id: blank_to_nil(params["team_id"]),
+        email: email,
+        role: non_empty_string(params["role"], "member"),
+        max_budget_usd: max_budget_usd,
+        inserted_at: now,
+        updated_at: now
+      }
+
+      with :ok <- persist_sync(fn -> AuthQueries.insert_user(dump_uuids(user)) end) do
+        apply_remote_user_upsert(user)
+        Warn.Cluster.broadcast({:user_upsert, user})
+        Audit.log("user.create", %{user_id: user.id, email: user.email})
+        {:ok, user}
+      end
+    end
   end
 
   def update_user(id, params) when is_binary(id) do
@@ -469,18 +540,29 @@ defmodule Warn.Auth do
         {:error, :not_found}
 
       user ->
-        updated =
-          user
-          |> maybe_update(:team_id, params, "team_id", &blank_to_nil/1)
-          |> maybe_update(:email, params, "email", &non_empty_string(&1, user.email))
-          |> maybe_update(:role, params, "role", &non_empty_string(&1, user.role))
-          |> maybe_update(:max_budget_usd, params, "max_budget_usd", &parse_float/1)
-          |> Map.put(:updated_at, DateTime.utc_now())
+        next_email =
+          if Map.has_key?(params, "email"),
+            do: non_empty_string(params["email"], user.email),
+            else: user.email
 
-        apply_remote_user_upsert(updated)
-        Warn.Cluster.broadcast({:user_upsert, updated})
-        persist_async(fn -> AuthQueries.update_user(dump_uuids(updated)) end)
-        {:ok, updated}
+        with :ok <- validate_unique_email(next_email, id),
+             {:ok, max_budget_usd} <-
+               maybe_parse_non_neg_float(params, "max_budget_usd", user.max_budget_usd) do
+          updated =
+            user
+            |> maybe_update(:team_id, params, "team_id", &blank_to_nil/1)
+            |> Map.put(:email, next_email)
+            |> maybe_update(:role, params, "role", &non_empty_string(&1, user.role))
+            |> Map.put(:max_budget_usd, max_budget_usd)
+            |> Map.put(:updated_at, DateTime.utc_now())
+
+          with :ok <- persist_sync(fn -> AuthQueries.update_user(dump_uuids(updated)) end) do
+            apply_remote_user_upsert(updated)
+            Warn.Cluster.broadcast({:user_upsert, updated})
+            Audit.log("user.update", %{user_id: updated.id, email: updated.email})
+            {:ok, updated}
+          end
+        end
     end
   end
 
@@ -489,11 +571,13 @@ defmodule Warn.Auth do
       nil ->
         {:error, :not_found}
 
-      _user ->
-        apply_remote_user_delete(id)
-        Warn.Cluster.broadcast({:user_delete, id})
-        persist_async(fn -> AuthQueries.delete_user(dump_uuids(%{id: id})) end)
-        :ok
+      user ->
+        with :ok <- persist_sync(fn -> AuthQueries.delete_user(dump_uuids(%{id: id})) end) do
+          apply_remote_user_delete(id)
+          Warn.Cluster.broadcast({:user_delete, id})
+          Audit.log("user.delete", %{user_id: id, email: user.email})
+          :ok
+        end
     end
   end
 
@@ -534,6 +618,22 @@ defmodule Warn.Auth do
     |> Base.encode16(case: :lower)
   end
 
+  defp constant_time_equal?(a, b) when is_binary(a) and is_binary(b) do
+    Plug.Crypto.secure_compare(:crypto.hash(:sha256, a), :crypto.hash(:sha256, b))
+  end
+
+  defp validate_unique_email("", _exclude_id), do: {:error, :invalid_email}
+
+  defp validate_unique_email(email, exclude_id) do
+    lower = String.downcase(email)
+
+    duplicate? =
+      list_users()
+      |> Enum.any?(fn u -> u.id != exclude_id and String.downcase(u.email) == lower end)
+
+    if duplicate?, do: {:error, :duplicate_email}, else: :ok
+  end
+
   defp fetch_key_by_hash(hash) do
     case :ets.lookup(@table, {:key, hash}) do
       [{_, record}] ->
@@ -566,15 +666,27 @@ defmodule Warn.Auth do
 
   defp validate_key(record), do: {:ok, record}
 
-  defp persist_async(fun) do
+  defp persist_sync(fun) do
     if repo_started?() do
-      Task.start(fn ->
-        try do
-          fun.()
-        rescue
-          _ -> :ok
+      try do
+        case fun.() do
+          {:ok, _} ->
+            :ok
+
+          :ok ->
+            :ok
+
+          {:error, reason} ->
+            Logger.error("auth persistence failed: #{inspect(reason)}")
+            {:error, :persistence_failed}
         end
-      end)
+      rescue
+        err ->
+          Logger.error("auth persistence exception: #{Exception.message(err)}")
+          {:error, :persistence_failed}
+      end
+    else
+      :ok
     end
   end
 
@@ -600,8 +712,12 @@ defmodule Warn.Auth do
   defp blank_to_nil(nil), do: nil
   defp blank_to_nil(""), do: nil
 
-  defp blank_to_nil(val) when is_binary(val),
-    do: String.trim(val) |> then(&if(&1 == "", do: nil, else: &1))
+  defp blank_to_nil(val) when is_binary(val) do
+    case String.trim(val) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
 
   defp blank_to_nil(val), do: val
 
@@ -622,30 +738,50 @@ defmodule Warn.Auth do
     end
   end
 
-  defp parse_int(nil), do: nil
-  defp parse_int(val) when is_integer(val), do: val
-
-  defp parse_int(val) when is_binary(val) do
-    case Integer.parse(val) do
-      {n, ""} -> n
-      _ -> nil
+  defp maybe_parse_non_neg_float(params, key, current) do
+    if Map.has_key?(params, key) do
+      parse_non_neg_float(Map.get(params, key))
+    else
+      {:ok, current}
     end
   end
 
-  defp parse_int(_), do: nil
-
-  defp parse_float(nil), do: nil
-  defp parse_float(val) when is_float(val), do: val
-  defp parse_float(val) when is_integer(val), do: val * 1.0
-
-  defp parse_float(val) when is_binary(val) do
-    case Float.parse(val) do
-      {n, ""} -> n
-      _ -> nil
+  defp maybe_parse_non_neg_int(params, key, current) do
+    if Map.has_key?(params, key) do
+      parse_non_neg_int(Map.get(params, key))
+    else
+      {:ok, current}
     end
   end
 
-  defp parse_float(_), do: nil
+  defp parse_non_neg_int(nil), do: {:ok, nil}
+  defp parse_non_neg_int(""), do: {:ok, nil}
+  defp parse_non_neg_int(val) when is_integer(val) and val >= 0, do: {:ok, val}
+  defp parse_non_neg_int(val) when is_integer(val), do: {:error, :invalid_limit}
+
+  defp parse_non_neg_int(val) when is_binary(val) do
+    case Integer.parse(String.trim(val)) do
+      {n, ""} when n >= 0 -> {:ok, n}
+      _ -> {:error, :invalid_limit}
+    end
+  end
+
+  defp parse_non_neg_int(_), do: {:error, :invalid_limit}
+
+  defp parse_non_neg_float(nil), do: {:ok, nil}
+  defp parse_non_neg_float(""), do: {:ok, nil}
+  defp parse_non_neg_float(val) when is_float(val) and val >= 0.0, do: {:ok, val}
+  defp parse_non_neg_float(val) when is_integer(val) and val >= 0, do: {:ok, val * 1.0}
+  defp parse_non_neg_float(val) when is_number(val), do: {:error, :invalid_budget}
+
+  defp parse_non_neg_float(val) when is_binary(val) do
+    case Float.parse(String.trim(val)) do
+      {n, ""} when n >= 0.0 -> {:ok, n}
+      _ -> {:error, :invalid_budget}
+    end
+  end
+
+  defp parse_non_neg_float(_), do: {:error, :invalid_budget}
 
   defp parse_datetime(nil), do: nil
   defp parse_datetime(%DateTime{} = dt), do: dt

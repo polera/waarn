@@ -1,10 +1,15 @@
 defmodule Warn.Credentials do
   use GenServer
 
+  require Logger
+
+  alias Warn.{Audit, Security}
   alias Warn.Queries.Credentials, as: CredentialQueries
 
   @table :warn_provider_credentials
   @aad "warn_provider_credentials_v1"
+  @kdf_salt "warn_credentials_kdf_v1"
+  @kdf_iterations 100_000
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -30,73 +35,82 @@ defmodule Warn.Credentials do
 
   def put_credential(name, provider, secrets)
       when is_binary(name) and name != "" and is_map(secrets) do
-    now = DateTime.utc_now()
-    id = Ecto.UUID.generate()
     clean_secrets = normalize_secrets(secrets)
-    preview = build_preview(clean_secrets)
-    encrypted = encrypt(Jason.encode!(clean_secrets))
 
-    record = %{
-      id: id,
-      name: name,
-      provider: to_string(provider),
-      secrets: clean_secrets,
-      key_preview: preview,
-      inserted_at: now,
-      updated_at: now
-    }
+    with :ok <- validate_secret_paths(clean_secrets) do
+      now = DateTime.utc_now()
+      id = Ecto.UUID.generate()
+      preview = build_preview(clean_secrets)
+      encrypted = encrypt(Jason.encode!(clean_secrets))
 
-    apply_remote_upsert(record)
-    Warn.Cluster.broadcast({:credential_upsert, record})
-
-    persist_async(fn ->
-      CredentialQueries.upsert_credential(%{
-        id: Ecto.UUID.dump!(id),
+      record = %{
+        id: id,
         name: name,
         provider: to_string(provider),
-        encrypted_payload: encrypted,
+        secrets: clean_secrets,
         key_preview: preview,
         inserted_at: now,
         updated_at: now
-      })
-    end)
+      }
 
-    {:ok, public_view(record)}
+      with :ok <-
+             persist_sync(fn ->
+               CredentialQueries.upsert_credential(%{
+                 id: Ecto.UUID.dump!(id),
+                 name: name,
+                 provider: to_string(provider),
+                 encrypted_payload: encrypted,
+                 key_preview: preview,
+                 inserted_at: now,
+                 updated_at: now
+               })
+             end) do
+        apply_remote_upsert(record)
+        Warn.Cluster.broadcast({:credential_upsert, record})
+        Audit.log("credential.put", %{name: name, provider: record.provider})
+        {:ok, public_view(record)}
+      end
+    end
   end
 
   def update_credential(name, provider, secrets)
       when is_binary(name) and name != "" and is_map(secrets) do
     case :ets.lookup(@table, name) do
       [{^name, existing}] ->
-        merged_secrets = Map.merge(existing.secrets, normalize_secrets(secrets))
-        now = DateTime.utc_now()
-        preview = build_preview(merged_secrets)
-        encrypted = encrypt(Jason.encode!(merged_secrets))
+        incoming = normalize_secrets(secrets)
 
-        record = %{
-          existing
-          | provider: to_string(provider),
-            secrets: merged_secrets,
-            key_preview: preview,
-            updated_at: now
-        }
+        with :ok <- validate_secret_paths(incoming) do
+          merged_secrets = Map.merge(existing.secrets, incoming)
+          now = DateTime.utc_now()
+          preview = build_preview(merged_secrets)
+          encrypted = encrypt(Jason.encode!(merged_secrets))
 
-        apply_remote_upsert(record)
-        Warn.Cluster.broadcast({:credential_upsert, record})
+          record = %{
+            existing
+            | provider: to_string(provider),
+              secrets: merged_secrets,
+              key_preview: preview,
+              updated_at: now
+          }
 
-        persist_async(fn ->
-          CredentialQueries.upsert_credential(%{
-            id: Ecto.UUID.dump!(record.id),
-            name: record.name,
-            provider: record.provider,
-            encrypted_payload: encrypted,
-            key_preview: preview,
-            inserted_at: record.inserted_at,
-            updated_at: now
-          })
-        end)
-
-        {:ok, public_view(record)}
+          with :ok <-
+                 persist_sync(fn ->
+                   CredentialQueries.upsert_credential(%{
+                     id: Ecto.UUID.dump!(record.id),
+                     name: record.name,
+                     provider: record.provider,
+                     encrypted_payload: encrypted,
+                     key_preview: preview,
+                     inserted_at: record.inserted_at,
+                     updated_at: now
+                   })
+                 end) do
+            apply_remote_upsert(record)
+            Warn.Cluster.broadcast({:credential_upsert, record})
+            Audit.log("credential.update", %{name: name, provider: record.provider})
+            {:ok, public_view(record)}
+          end
+        end
 
       [] ->
         {:error, :not_found}
@@ -111,10 +125,12 @@ defmodule Warn.Credentials do
   end
 
   def delete_credential(name) when is_binary(name) do
-    apply_remote_delete(name)
-    Warn.Cluster.broadcast({:credential_delete, name})
-    persist_async(fn -> CredentialQueries.delete_credential_by_name(name: name) end)
-    :ok
+    with :ok <- persist_sync(fn -> CredentialQueries.delete_credential_by_name(name: name) end) do
+      apply_remote_delete(name)
+      Warn.Cluster.broadcast({:credential_delete, name})
+      Audit.log("credential.delete", %{name: name})
+      :ok
+    end
   end
 
   def list_credentials do
@@ -185,16 +201,28 @@ defmodule Warn.Credentials do
               }
 
               :ets.insert(@table, {record.name, record})
+            else
+              {:error, reason} ->
+                Logger.error("credential decrypt failed for #{row.name}: #{inspect(reason)}")
             end
           end)
 
-        _ ->
-          :ok
+        {:error, reason} ->
+          Logger.error("credential hydration failed: #{inspect(reason)}")
       end
     end
 
     :ok
   end
+
+  defp validate_secret_paths(%{credentials_file: path}) when is_binary(path) and path != "" do
+    case Security.validate_credentials_path(path) do
+      {:ok, _} -> :ok
+      {:error, _} = err -> err
+    end
+  end
+
+  defp validate_secret_paths(_), do: :ok
 
   defp merge_missing_secrets(deployment, secrets) do
     Enum.reduce(
@@ -272,35 +300,74 @@ defmodule Warn.Credentials do
   end
 
   defp decrypt(<<iv::binary-size(12), tag::binary-size(16), ciphertext::binary>>) do
-    key = encryption_key()
+    case decrypt_with_key(encryption_key(), iv, tag, ciphertext) do
+      {:ok, plaintext} ->
+        {:ok, plaintext}
 
-    case :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, ciphertext, @aad, tag, false) do
-      plaintext when is_binary(plaintext) -> {:ok, plaintext}
-      :error -> {:error, :decryption_failed}
+      :error ->
+        case decrypt_with_key(legacy_encryption_key(), iv, tag, ciphertext) do
+          {:ok, plaintext} -> {:ok, plaintext}
+          :error -> {:error, :decryption_failed}
+        end
     end
   end
 
   defp decrypt(_), do: {:error, :invalid_ciphertext}
 
-  defp encryption_key do
-    raw =
-      Application.get_env(:warn, :encryption_key) ||
-        System.get_env("WARN_ENCRYPTION_KEY") ||
-        System.get_env("SECRET_KEY_BASE") ||
-        "warn_local_dev_encryption_key"
-
-    :crypto.hash(:sha256, raw)
+  defp decrypt_with_key(key, iv, tag, ciphertext) do
+    case :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, ciphertext, @aad, tag, false) do
+      plaintext when is_binary(plaintext) -> {:ok, plaintext}
+      :error -> :error
+    end
   end
 
-  defp persist_async(fun) do
+  defp encryption_key do
+    raw = raw_encryption_secret()
+    cache_key = {__MODULE__, :kdf_key, raw}
+
+    case :persistent_term.get(cache_key, nil) do
+      nil ->
+        derived = :crypto.pbkdf2_hmac(:sha256, raw, @kdf_salt, @kdf_iterations, 32)
+        :persistent_term.put(cache_key, derived)
+        derived
+
+      derived ->
+        derived
+    end
+  end
+
+  defp legacy_encryption_key do
+    :crypto.hash(:sha256, raw_encryption_secret())
+  end
+
+  defp raw_encryption_secret do
+    Application.get_env(:warn, :encryption_key) ||
+      System.get_env("WARN_ENCRYPTION_KEY") ||
+      System.get_env("SECRET_KEY_BASE") ||
+      "warn_local_dev_encryption_key"
+  end
+
+  defp persist_sync(fun) do
     if repo_started?() do
-      Task.start(fn ->
-        try do
-          fun.()
-        rescue
-          _ -> :ok
+      try do
+        case fun.() do
+          {:ok, _} ->
+            :ok
+
+          :ok ->
+            :ok
+
+          {:error, reason} ->
+            Logger.error("credential persistence failed: #{inspect(reason)}")
+            {:error, :persistence_failed}
         end
-      end)
+      rescue
+        err ->
+          Logger.error("credential persistence exception: #{Exception.message(err)}")
+          {:error, :persistence_failed}
+      end
+    else
+      :ok
     end
   end
 

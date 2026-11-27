@@ -2,14 +2,12 @@ services:
   postgres:
     image: docker.io/library/postgres:17-alpine
     environment:
-      POSTGRES_USER: warn
-      POSTGRES_PASSWORD: warn
-      POSTGRES_DB: warn
+      POSTGRES_USER: ${POSTGRES_USER:-warn}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-warn}
+      POSTGRES_DB: ${POSTGRES_DB:-warn}
       PGDATA: /var/lib/postgresql/data/pgdata
-    ports:
-      - "5432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U warn -d warn"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-warn} -d ${POSTGRES_DB:-warn}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -18,10 +16,9 @@ services:
 
   valkey:
     image: docker.io/valkey/valkey:8-alpine
-    ports:
-      - "6379:6379"
+    command: ["valkey-server", "--requirepass", "${VALKEY_PASSWORD:-warn_local_dev_valkey}"]
     healthcheck:
-      test: ["CMD", "valkey-cli", "ping"]
+      test: ["CMD-SHELL", "valkey-cli -a ${VALKEY_PASSWORD:-warn_local_dev_valkey} ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -39,17 +36,19 @@ services:
       RELEASE_COOKIE: ${RELEASE_COOKIE:-warn_cluster_cookie}
       CLUSTER_STRATEGY: ${CLUSTER_STRATEGY:-epmd}
       CLUSTER_HOSTS: ${CLUSTER_HOSTS:-warn1@warn1,warn2@warn2}
-      DATABASE_URL: ecto://warn:warn@postgres:5432/warn
-      VALKEY_URL: redis://valkey:6379/0
+      DATABASE_URL: ecto://${POSTGRES_USER:-warn}:${POSTGRES_PASSWORD:-warn}@postgres:5432/${POSTGRES_DB:-warn}
+      VALKEY_URL: redis://:${VALKEY_PASSWORD:-warn_local_dev_valkey}@valkey:6379/0
       WARN_CONFIG_PATH: /app/warn.yaml
+      WARN_ALLOW_INSECURE_DEV: ${WARN_ALLOW_INSECURE_DEV:-true}
+      WARN_ALLOWED_ORIGINS: ${WARN_ALLOWED_ORIGINS:-//localhost:4001,//127.0.0.1:4001}
       WARN_MASTER_KEY: ${WARN_MASTER_KEY:-}
       WARN_ENCRYPTION_KEY: ${WARN_ENCRYPTION_KEY:-warn_local_dev_encryption_key}
       VERTEX_PROJECT_ID: ${VERTEX_PROJECT_ID:-}
       VERTEX_LOCATION: ${VERTEX_LOCATION:-us-central1}
       AWS_REGION: ${AWS_REGION:-us-east-1}
     ports:
-      - "4000:4000"
-      - "4001:4001"
+      - "127.0.0.1:4000:4000"
+      - "127.0.0.1:4001:4001"
     depends_on:
       postgres:
         condition: service_healthy
@@ -69,17 +68,19 @@ services:
       RELEASE_COOKIE: ${RELEASE_COOKIE:-warn_cluster_cookie}
       CLUSTER_STRATEGY: ${CLUSTER_STRATEGY:-epmd}
       CLUSTER_HOSTS: ${CLUSTER_HOSTS:-warn1@warn1,warn2@warn2}
-      DATABASE_URL: ecto://warn:warn@postgres:5432/warn
-      VALKEY_URL: redis://valkey:6379/0
+      DATABASE_URL: ecto://${POSTGRES_USER:-warn}:${POSTGRES_PASSWORD:-warn}@postgres:5432/${POSTGRES_DB:-warn}
+      VALKEY_URL: redis://:${VALKEY_PASSWORD:-warn_local_dev_valkey}@valkey:6379/0
       WARN_CONFIG_PATH: /app/warn.yaml
+      WARN_ALLOW_INSECURE_DEV: ${WARN_ALLOW_INSECURE_DEV:-true}
+      WARN_ALLOWED_ORIGINS: ${WARN_ALLOWED_ORIGINS:-//localhost:4011,//127.0.0.1:4011}
       WARN_MASTER_KEY: ${WARN_MASTER_KEY:-}
       WARN_ENCRYPTION_KEY: ${WARN_ENCRYPTION_KEY:-warn_local_dev_encryption_key}
       VERTEX_PROJECT_ID: ${VERTEX_PROJECT_ID:-}
       VERTEX_LOCATION: ${VERTEX_LOCATION:-us-central1}
       AWS_REGION: ${AWS_REGION:-us-east-1}
     ports:
-      - "4010:4000"
-      - "4011:4001"
+      - "127.0.0.1:4010:4000"
+      - "127.0.0.1:4011:4001"
     depends_on:
       postgres:
         condition: service_healthy

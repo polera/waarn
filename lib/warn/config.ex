@@ -1,6 +1,10 @@
 defmodule Warn.Config do
   use GenServer
 
+  require Logger
+
+  alias Warn.{Audit, Security}
+
   @models_key {__MODULE__, :models}
   @router_key {__MODULE__, :router_settings}
   @cache_key {__MODULE__, :cache_settings}
@@ -96,84 +100,105 @@ defmodule Warn.Config do
     model_name =
       params["model_name"] || params[:model_name] || (existing && existing.model_name) || ""
 
-    provider =
-      parse_provider(
-        params["provider"] || params[:provider] || (existing && existing.provider) || :openai
-      )
+    raw_provider =
+      params["provider"] || params[:provider] || (existing && existing.provider) || :openai
 
     model = params["model"] || params[:model] || (existing && existing.model) || ""
+    api_base = pick_optional(params, :api_base, existing && Map.get(existing, :api_base))
 
-    entry = %{
-      id: id,
-      model_name: String.trim(to_string(model_name)),
-      provider: provider,
-      model: String.trim(to_string(model)),
-      credential_name:
-        pick_optional(params, :credential_name, existing && Map.get(existing, :credential_name)),
-      api_base: pick_optional(params, :api_base, existing && Map.get(existing, :api_base)),
-      api_key: pick_optional(params, :api_key, existing && Map.get(existing, :api_key)),
-      project_id: pick_optional(params, :project_id, existing && Map.get(existing, :project_id)),
-      location:
-        pick_optional(params, :location, existing && Map.get(existing, :location)) ||
-          "us-central1",
-      credentials_file:
-        pick_optional(params, :credentials_file, existing && Map.get(existing, :credentials_file)),
-      access_token:
-        pick_optional(params, :access_token, existing && Map.get(existing, :access_token)),
-      region:
-        pick_optional(params, :region, existing && Map.get(existing, :region)) || "us-east-1",
-      aws_access_key_id:
-        pick_optional(
-          params,
-          :aws_access_key_id,
-          existing && Map.get(existing, :aws_access_key_id)
-        ),
-      aws_secret_access_key:
-        pick_optional(
-          params,
-          :aws_secret_access_key,
-          existing && Map.get(existing, :aws_secret_access_key)
-        ),
-      aws_session_token:
-        pick_optional(
-          params,
-          :aws_session_token,
-          existing && Map.get(existing, :aws_session_token)
-        ),
-      anthropic_version:
-        pick_optional(
-          params,
-          :anthropic_version,
-          existing && Map.get(existing, :anthropic_version)
-        ) ||
-          "2023-06-01",
-      weight: parse_int(params["weight"] || params[:weight], (existing && existing.weight) || 1),
-      priority:
-        parse_int(params["priority"] || params[:priority], (existing && existing.priority) || 0),
-      headers: (existing && Map.get(existing, :headers)) || %{}
-    }
+    with {:ok, provider} <- parse_provider_strict(raw_provider),
+         :ok <- Security.validate_upstream_url(api_base) do
+      entry = %{
+        id: id,
+        model_name: String.trim(to_string(model_name)),
+        provider: provider,
+        model: String.trim(to_string(model)),
+        credential_name:
+          pick_optional(params, :credential_name, existing && Map.get(existing, :credential_name)),
+        api_base: api_base,
+        api_key: pick_optional(params, :api_key, existing && Map.get(existing, :api_key)),
+        project_id:
+          pick_optional(params, :project_id, existing && Map.get(existing, :project_id)),
+        location:
+          pick_optional(params, :location, existing && Map.get(existing, :location)) ||
+            "us-central1",
+        credentials_file:
+          pick_optional(
+            params,
+            :credentials_file,
+            existing && Map.get(existing, :credentials_file)
+          ),
+        access_token:
+          pick_optional(params, :access_token, existing && Map.get(existing, :access_token)),
+        region:
+          pick_optional(params, :region, existing && Map.get(existing, :region)) || "us-east-1",
+        aws_access_key_id:
+          pick_optional(
+            params,
+            :aws_access_key_id,
+            existing && Map.get(existing, :aws_access_key_id)
+          ),
+        aws_secret_access_key:
+          pick_optional(
+            params,
+            :aws_secret_access_key,
+            existing && Map.get(existing, :aws_secret_access_key)
+          ),
+        aws_session_token:
+          pick_optional(
+            params,
+            :aws_session_token,
+            existing && Map.get(existing, :aws_session_token)
+          ),
+        anthropic_version:
+          pick_optional(
+            params,
+            :anthropic_version,
+            existing && Map.get(existing, :anthropic_version)
+          ) ||
+            "2023-06-01",
+        weight:
+          max(
+            parse_int(params["weight"] || params[:weight], (existing && existing.weight) || 1),
+            1
+          ),
+        priority:
+          max(
+            parse_int(
+              params["priority"] || params[:priority],
+              (existing && existing.priority) || 0
+            ),
+            0
+          ),
+        headers: (existing && Map.get(existing, :headers)) || %{}
+      }
 
-    updated_list =
-      list_all_deployments()
-      |> Enum.reject(&(&1.id == id))
-      |> Kernel.++([entry])
+      with :ok <- persist_deployment_upsert(entry) do
+        updated_list =
+          list_all_deployments()
+          |> Enum.reject(&(&1.id == id))
+          |> Kernel.++([entry])
 
-    models = group_models(updated_list)
-    :persistent_term.put(@models_key, models)
-    Warn.Cluster.broadcast({:models, models})
-    persist_deployment_upsert(entry)
-    {:ok, entry}
+        models = group_models(updated_list)
+        :persistent_term.put(@models_key, models)
+        Warn.Cluster.broadcast({:models, models})
+        Audit.log("deployment.upsert", %{deployment_id: entry.id, model: entry.model_name})
+        {:ok, entry}
+      end
+    end
   end
 
   def delete_deployment(id) when is_binary(id) do
     deployments = list_all_deployments()
 
     if Enum.any?(deployments, &(&1.id == id)) do
-      models = deployments |> Enum.reject(&(&1.id == id)) |> group_models()
-      :persistent_term.put(@models_key, models)
-      Warn.Cluster.broadcast({:models, models})
-      persist_deployment_delete(id)
-      :ok
+      with :ok <- persist_deployment_delete(id) do
+        models = deployments |> Enum.reject(&(&1.id == id)) |> group_models()
+        :persistent_term.put(@models_key, models)
+        Warn.Cluster.broadcast({:models, models})
+        Audit.log("deployment.delete", %{deployment_id: id})
+        :ok
+      end
     else
       {:error, :not_found}
     end
@@ -477,17 +502,25 @@ defmodule Warn.Config do
 
   defp parse_fallbacks(_), do: %{}
 
-  defp parse_provider("openai"), do: :openai
-  defp parse_provider("vertex"), do: :vertex
-  defp parse_provider("vertex_ai"), do: :vertex
-  defp parse_provider("anthropic"), do: :anthropic
-  defp parse_provider("bedrock"), do: :bedrock
-  defp parse_provider(:openai), do: :openai
-  defp parse_provider(:vertex), do: :vertex
-  defp parse_provider(:anthropic), do: :anthropic
-  defp parse_provider(:bedrock), do: :bedrock
-  defp parse_provider(other) when is_binary(other), do: String.to_atom(other)
-  defp parse_provider(other), do: other
+  defp parse_provider(raw) do
+    case parse_provider_strict(raw) do
+      {:ok, provider} -> provider
+      {:error, _} -> :unknown
+    end
+  end
+
+  defp parse_provider_strict("openai"), do: {:ok, :openai}
+  defp parse_provider_strict("vertex"), do: {:ok, :vertex}
+  defp parse_provider_strict("vertex_ai"), do: {:ok, :vertex}
+  defp parse_provider_strict("anthropic"), do: {:ok, :anthropic}
+  defp parse_provider_strict("bedrock"), do: {:ok, :bedrock}
+  defp parse_provider_strict("jev"), do: {:ok, :jev}
+  defp parse_provider_strict(:openai), do: {:ok, :openai}
+  defp parse_provider_strict(:vertex), do: {:ok, :vertex}
+  defp parse_provider_strict(:anthropic), do: {:ok, :anthropic}
+  defp parse_provider_strict(:bedrock), do: {:ok, :bedrock}
+  defp parse_provider_strict(:jev), do: {:ok, :jev}
+  defp parse_provider_strict(_), do: {:error, :unsupported_provider}
 
   defp parse_int(nil, default), do: default
   defp parse_int(val, _default) when is_integer(val), do: val
@@ -554,30 +587,42 @@ defmodule Warn.Config do
             ])
             |> Map.new(fn {k, v} -> {Atom.to_string(k), v} end)
 
-          Task.start(fn ->
-            try do
-              Warn.Queries.Deployments.upsert_deployment(%{
-                id: bin_id,
-                model_name: entry.model_name,
-                provider: to_string(entry.provider),
-                provider_model: entry.model,
-                config: config,
-                weight: entry.weight,
-                priority: entry.priority,
-                rpm_limit: nil,
-                tpm_limit: nil,
-                enabled: true,
-                inserted_at: now,
-                updated_at: now
-              })
-            rescue
-              _ -> :ok
+          try do
+            case Warn.Queries.Deployments.upsert_deployment(%{
+                   id: bin_id,
+                   model_name: entry.model_name,
+                   provider: to_string(entry.provider),
+                   provider_model: entry.model,
+                   config: config,
+                   weight: entry.weight,
+                   priority: entry.priority,
+                   rpm_limit: nil,
+                   tpm_limit: nil,
+                   enabled: true,
+                   inserted_at: now,
+                   updated_at: now
+                 }) do
+              {:ok, _} ->
+                :ok
+
+              :ok ->
+                :ok
+
+              {:error, reason} ->
+                Logger.error("deployment upsert persistence failed: #{inspect(reason)}")
+                {:error, :persistence_failed}
             end
-          end)
+          rescue
+            err ->
+              Logger.error("deployment upsert persistence exception: #{Exception.message(err)}")
+              {:error, :persistence_failed}
+          end
 
         :error ->
           :ok
       end
+    else
+      :ok
     end
   end
 
@@ -585,17 +630,29 @@ defmodule Warn.Config do
     if Process.whereis(Warn.Repo) != nil do
       case Ecto.UUID.dump(id) do
         {:ok, bin_id} ->
-          Task.start(fn ->
-            try do
-              Warn.Queries.Deployments.delete_deployment(id: bin_id)
-            rescue
-              _ -> :ok
+          try do
+            case Warn.Queries.Deployments.delete_deployment(id: bin_id) do
+              {:ok, _} ->
+                :ok
+
+              :ok ->
+                :ok
+
+              {:error, reason} ->
+                Logger.error("deployment delete persistence failed: #{inspect(reason)}")
+                {:error, :persistence_failed}
             end
-          end)
+          rescue
+            err ->
+              Logger.error("deployment delete persistence exception: #{Exception.message(err)}")
+              {:error, :persistence_failed}
+          end
 
         :error ->
           :ok
       end
+    else
+      :ok
     end
   end
 end

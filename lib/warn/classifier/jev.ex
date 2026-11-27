@@ -9,32 +9,39 @@ defmodule Warn.Classifier.Jev do
       {:error, {:config_error, "missing TYPESAFE_API_KEY for jev classifier"}}
     else
       url = endpoint_url(settings[:api_base])
-      model = settings[:model] || @default_model
-      timeout_ms = settings[:timeout_ms] || 750
 
-      body = %{
-        "model" => model,
-        "state" => state,
-        "questions" => build_questions(route)
-      }
+      case Warn.Security.validate_upstream_url(url) do
+        :ok ->
+          model = settings[:model] || @default_model
+          timeout_ms = settings[:timeout_ms] || 750
 
-      req_opts = [
-        finch: [name: Warn.Finch],
-        headers: [{"authorization", "Bearer #{api_key}"}],
-        json: body,
-        receive_timeout: timeout_ms,
-        retry: false
-      ]
+          body = %{
+            "model" => model,
+            "state" => state,
+            "questions" => build_questions(route)
+          }
 
-      case Req.post(url, req_opts) do
-        {:ok, %Req.Response{status: status, body: resp_body}} when status in 200..299 ->
-          parse_response(resp_body, route)
+          req_opts = [
+            finch: [name: Warn.Finch],
+            headers: [{"authorization", "Bearer #{api_key}"}],
+            json: body,
+            receive_timeout: timeout_ms,
+            retry: false
+          ]
 
-        {:ok, %Req.Response{status: status, body: resp_body}} ->
-          {:error, {:upstream_error, status, resp_body}}
+          case Req.post(url, req_opts) do
+            {:ok, %Req.Response{status: status, body: resp_body}} when status in 200..299 ->
+              parse_response(resp_body, route)
+
+            {:ok, %Req.Response{status: status, body: resp_body}} ->
+              {:error, {:upstream_error, status, resp_body}}
+
+            {:error, reason} ->
+              {:error, {:transport_error, reason}}
+          end
 
         {:error, reason} ->
-          {:error, {:transport_error, reason}}
+          {:error, {:config_error, "invalid classifier url: #{reason}"}}
       end
     end
   end

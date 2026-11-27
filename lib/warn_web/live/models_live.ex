@@ -1,6 +1,8 @@
 defmodule WarnWeb.ModelsLive do
   use Phoenix.LiveView
 
+  require Logger
+
   alias Warn.{Config, Credentials}
   alias Warn.Router.DeploymentTracker
 
@@ -26,13 +28,19 @@ defmodule WarnWeb.ModelsLive do
 
     if model_name != "" and model != "" do
       attrs = Map.put(params, "id", params["record_id"])
-      {:ok, dep} = Config.upsert_deployment(attrs)
-      action = if socket.assigns.editing_deployment, do: "updated", else: "created"
 
-      {:noreply,
-       socket
-       |> assign(editing_deployment: nil, notice: "Deployment #{dep.model_name} #{action}")
-       |> reload()}
+      case Config.upsert_deployment(attrs) do
+        {:ok, dep} ->
+          action = if socket.assigns.editing_deployment, do: "updated", else: "created"
+
+          {:noreply,
+           socket
+           |> assign(editing_deployment: nil, notice: "Deployment #{dep.model_name} #{action}")
+           |> reload()}
+
+        {:error, reason} ->
+          {:noreply, assign(socket, notice: format_deployment_error(reason))}
+      end
     else
       {:noreply, assign(socket, notice: "Model alias and upstream model are required")}
     end
@@ -97,11 +105,13 @@ defmodule WarnWeb.ModelsLive do
          |> reload()}
 
       {:error, reason} ->
+        Logger.warning("playground request failed: #{inspect(reason)}")
+
         {:noreply,
          assign(socket,
            playground_output: nil,
            playground_meta: nil,
-           playground_error: inspect(reason)
+           playground_error: format_playground_error(reason)
          )
          |> reload()}
     end
@@ -323,4 +333,15 @@ defmodule WarnWeb.ModelsLive do
       router_settings: Config.router_settings()
     )
   end
+
+  defp format_deployment_error(:unsupported_provider), do: "Unsupported provider"
+  defp format_deployment_error(:insecure_upstream_scheme), do: "API base must use https://"
+  defp format_deployment_error(:blocked_upstream_host), do: "API base host is not permitted"
+  defp format_deployment_error(:invalid_upstream_url), do: "Invalid API base URL"
+  defp format_deployment_error(_), do: "Unable to save deployment"
+
+  defp format_playground_error(:model_not_found), do: "Model not found"
+  defp format_playground_error({:guardrail_blocked, msg}), do: msg
+  defp format_playground_error({:upstream_error, status, _}), do: "Upstream error (#{status})"
+  defp format_playground_error(_), do: "Request failed; check server logs for details"
 end

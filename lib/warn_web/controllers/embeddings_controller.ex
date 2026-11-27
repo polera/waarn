@@ -2,6 +2,8 @@ defmodule WarnWeb.EmbeddingsController do
   use Phoenix.Controller, formats: [:json]
   use OpenApiSpex.ControllerSpecs
 
+  require Logger
+
   alias WarnWeb.Schemas.{EmbeddingRequest, EmbeddingResponse, ErrorResponse}
 
   operation(:create,
@@ -35,14 +37,24 @@ defmodule WarnWeb.EmbeddingsController do
         |> json(%{error: %{message: message, type: "guardrail_blocked"}})
 
       {:error, {:upstream_error, status, body}} ->
+        Logger.warning("upstream embeddings error status=#{status} body=#{inspect(body)}")
+
+        msg =
+          case body do
+            %{"error" => %{"message" => m}} when is_binary(m) -> m
+            _ -> "upstream provider returned an error"
+          end
+
         conn
         |> put_status(status)
-        |> json(%{error: %{message: inspect(body), type: "upstream_error"}})
+        |> json(%{error: %{message: msg, type: "upstream_error"}})
 
       {:error, reason} ->
+        Logger.warning("embeddings gateway error: #{inspect(reason)}")
+
         conn
         |> put_status(502)
-        |> json(%{error: %{message: inspect(reason), type: "gateway_error"}})
+        |> json(%{error: %{message: "upstream provider request failed", type: "gateway_error"}})
     end
   end
 end

@@ -1,11 +1,15 @@
 defmodule Warn.Router do
-  alias Warn.{Cache, Classifier, Config, Guardrail}
+  alias Warn.{Auth, Cache, Classifier, Config, Guardrail, Security}
+  alias Warn.Guardrail.PIIRedaction
   alias Warn.Provider.{Anthropic, Bedrock, OpenAI, Vertex}
   alias Warn.Router.{Balancer, DeploymentTracker}
 
   def chat_completion(params, opts \\ []) do
+    principal = Keyword.get(opts, :principal)
+
     with {:ok, checked_params} <- Guardrail.run_pre(params),
-         {:ok, routed_params, classifier_meta} <- Classifier.resolve_model(checked_params, opts) do
+         {:ok, routed_params, classifier_meta} <- Classifier.resolve_model(checked_params, opts),
+         :ok <- Auth.authorize_model(principal, routed_params["model"]) do
       Process.put(:warn_classifier_meta, classifier_meta)
 
       case Cache.get(:chat_completions, routed_params, opts) do
@@ -29,12 +33,16 @@ defmodule Warn.Router do
   end
 
   def chat_completion_stream(params, acc, on_chunk, opts \\ []) when is_function(on_chunk, 2) do
+    principal = Keyword.get(opts, :principal)
+    wrapped_chunk = wrap_stream_guardrail(on_chunk)
+
     with {:ok, checked_params} <- Guardrail.run_pre(params),
-         {:ok, routed_params, classifier_meta} <- Classifier.resolve_model(checked_params, opts) do
+         {:ok, routed_params, classifier_meta} <- Classifier.resolve_model(checked_params, opts),
+         :ok <- Auth.authorize_model(principal, routed_params["model"]) do
       Process.put(:warn_classifier_meta, classifier_meta)
 
       dispatch(routed_params, :chat_completions_stream, opts, fn mod, deployment ->
-        mod.chat_completion_stream(deployment, routed_params, acc, on_chunk)
+        mod.chat_completion_stream(deployment, routed_params, acc, wrapped_chunk)
       end)
     end
   end
@@ -69,27 +77,49 @@ defmodule Warn.Router do
   end
 
   def image_generation(params, opts \\ []) do
-    dispatch(params, :image_generation, opts, fn mod, deployment ->
-      call_optional(mod, :image_generation, [deployment, params])
-    end)
+    with {:ok, checked_params} <- Guardrail.run_pre(params) do
+      dispatch(checked_params, :image_generation, opts, fn mod, deployment ->
+        call_optional(mod, :image_generation, [deployment, checked_params])
+      end)
+    end
   end
 
   def audio_speech(params, opts \\ []) do
-    dispatch(params, :audio_speech, opts, fn mod, deployment ->
-      call_optional(mod, :audio_speech, [deployment, params])
-    end)
+    with {:ok, checked_params} <- Guardrail.run_pre(params) do
+      dispatch(checked_params, :audio_speech, opts, fn mod, deployment ->
+        call_optional(mod, :audio_speech, [deployment, checked_params])
+      end)
+    end
   end
 
   def audio_transcription(params, opts \\ []) do
-    dispatch(params, :audio_transcription, opts, fn mod, deployment ->
-      call_optional(mod, :audio_transcription, [deployment, params])
-    end)
+    with {:ok, checked_params} <- Guardrail.run_pre(params) do
+      dispatch(checked_params, :audio_transcription, opts, fn mod, deployment ->
+        call_optional(mod, :audio_transcription, [deployment, checked_params])
+      end)
+    end
   end
 
   def rerank(params, opts \\ []) do
-    dispatch(params, :rerank, opts, fn mod, deployment ->
-      call_optional(mod, :rerank, [deployment, params])
-    end)
+    with {:ok, checked_params} <- Guardrail.run_pre(params) do
+      dispatch(checked_params, :rerank, opts, fn mod, deployment ->
+        call_optional(mod, :rerank, [deployment, checked_params])
+      end)
+    end
+  end
+
+  defp wrap_stream_guardrail(on_chunk) do
+    redact_output? =
+      Enum.any?(Config.guardrails(), fn
+        %{type: :pii_redaction} = cfg -> Map.get(cfg, :redact_output, true)
+        _ -> false
+      end)
+
+    if redact_output? do
+      fn chunk, acc -> on_chunk.(PIIRedaction.redact_sse_chunk(chunk), acc) end
+    else
+      on_chunk
+    end
   end
 
   defp call_optional(mod, fun, args) do
@@ -103,19 +133,24 @@ defmodule Warn.Router do
 
   defp dispatch(params, endpoint, opts, fun) do
     model_name = Map.get(params, "model")
+    principal = Keyword.get(opts, :principal)
     settings = Config.router_settings()
 
-    with {:ok, candidate_plan} <- build_candidate_plan(model_name, settings) do
+    with {:ok, candidate_plan} <- build_candidate_plan(model_name, settings, principal) do
       execute_plan(candidate_plan, endpoint, settings, opts, fun)
     end
   end
 
-  defp build_candidate_plan(nil, _settings), do: {:error, :model_not_found}
-  defp build_candidate_plan("", _settings), do: {:error, :model_not_found}
+  defp build_candidate_plan(nil, _settings, _principal), do: {:error, :model_not_found}
+  defp build_candidate_plan("", _settings, _principal), do: {:error, :model_not_found}
 
-  defp build_candidate_plan(model_name, settings) do
+  defp build_candidate_plan(model_name, settings, principal) do
     fallback_models = Map.get(settings.fallbacks, model_name, [])
-    model_chain = [model_name | fallback_models] |> Enum.uniq()
+
+    model_chain =
+      [model_name | fallback_models]
+      |> Enum.uniq()
+      |> Enum.filter(&(Auth.authorize_model(principal, &1) == :ok))
 
     deployments =
       Enum.flat_map(model_chain, fn name ->
@@ -176,8 +211,19 @@ defmodule Warn.Router do
 
   defp run_with_retries(mod, deployment, endpoint, settings, attempts_left, opts, fun) do
     resolved_deployment = Warn.Credentials.attach_to_deployment(deployment)
+
+    case Security.validate_upstream_url(resolved_deployment[:api_base]) do
+      :ok ->
+        execute_attempt(mod, resolved_deployment, endpoint, settings, attempts_left, opts, fun)
+
+      {:error, reason} ->
+        {:error, {:config_error, "invalid upstream url: #{reason}"}}
+    end
+  end
+
+  defp execute_attempt(mod, deployment, endpoint, settings, attempts_left, opts, fun) do
     start_time = System.monotonic_time()
-    result = fun.(mod, resolved_deployment)
+    result = fun.(mod, deployment)
     duration = System.monotonic_time() - start_time
     latency_ms = System.convert_time_unit(duration, :native, :millisecond)
 

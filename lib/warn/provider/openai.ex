@@ -2,6 +2,7 @@ defmodule Warn.Provider.OpenAI do
   @behaviour Warn.Provider
 
   @default_base_url "https://api.openai.com/v1"
+  @max_upload_bytes 25 * 1024 * 1024
 
   @impl true
   def chat_completion(deployment, params) do
@@ -23,7 +24,12 @@ defmodule Warn.Provider.OpenAI do
   @impl true
   def chat_completion_stream(deployment, params, acc, on_chunk) when is_function(on_chunk, 2) do
     url = endpoint_url(deployment, "/chat/completions")
-    body = params |> Map.put("model", deployment.model) |> Map.put("stream", true)
+
+    body =
+      params
+      |> Map.put("model", deployment.model)
+      |> Map.put("stream", true)
+      |> Map.put_new("stream_options", %{"include_usage" => true})
 
     into_fun = fn {:data, chunk}, {req, resp} ->
       if resp.status in 200..299 do
@@ -128,17 +134,18 @@ defmodule Warn.Provider.OpenAI do
   @impl true
   def audio_transcription(deployment, params) do
     url = endpoint_url(deployment, "/audio/transcriptions")
-    form = build_transcription_multipart(deployment.model, params)
 
-    case Req.post(url, req_options(deployment, form_multipart: form)) do
-      {:ok, %Req.Response{status: status, body: resp_body}} when status in 200..299 ->
-        {:ok, if(is_map(resp_body), do: resp_body, else: %{"text" => resp_body})}
+    with {:ok, form} <- build_transcription_multipart(deployment.model, params) do
+      case Req.post(url, req_options(deployment, form_multipart: form)) do
+        {:ok, %Req.Response{status: status, body: resp_body}} when status in 200..299 ->
+          {:ok, if(is_map(resp_body), do: resp_body, else: %{"text" => resp_body})}
 
-      {:ok, %Req.Response{status: status, body: resp_body}} ->
-        {:error, {:upstream_error, status, resp_body}}
+        {:ok, %Req.Response{status: status, body: resp_body}} ->
+          {:error, {:upstream_error, status, resp_body}}
 
-      {:error, reason} ->
-        {:error, {:transport_error, reason}}
+        {:error, reason} ->
+          {:error, {:transport_error, reason}}
+      end
     end
   end
 
@@ -162,29 +169,48 @@ defmodule Warn.Provider.OpenAI do
   defp build_transcription_multipart(model, params) do
     base = [{"model", model}]
 
-    file_part =
-      case params["file"] do
-        %Plug.Upload{path: path, filename: filename, content_type: ct} ->
-          [{:file, {File.read!(path), filename: filename, content_type: ct || "audio/mpeg"}}]
+    with {:ok, file_part} <- read_upload_part(params["file"]) do
+      optional =
+        ["language", "prompt", "response_format", "temperature"]
+        |> Enum.flat_map(fn key ->
+          case params[key] do
+            nil -> []
+            val -> [{key, to_string(val)}]
+          end
+        end)
 
-        binary when is_binary(binary) ->
-          [{:file, {binary, filename: "audio.mp3", content_type: "audio/mpeg"}}]
-
-        _ ->
-          []
-      end
-
-    optional =
-      ["language", "prompt", "response_format", "temperature"]
-      |> Enum.flat_map(fn key ->
-        case params[key] do
-          nil -> []
-          val -> [{key, to_string(val)}]
-        end
-      end)
-
-    base ++ file_part ++ optional
+      {:ok, base ++ file_part ++ optional}
+    end
   end
+
+  defp read_upload_part(%Plug.Upload{path: path, filename: filename, content_type: ct}) do
+    case File.stat(path) do
+      {:ok, %{size: size}} when size <= @max_upload_bytes ->
+        case File.read(path) do
+          {:ok, data} ->
+            {:ok, [{:file, {data, filename: filename, content_type: ct || "audio/mpeg"}}]}
+
+          {:error, _} ->
+            {:error, {:invalid_request, "failed to read uploaded file"}}
+        end
+
+      {:ok, _} ->
+        {:error, {:invalid_request, "uploaded file exceeds maximum allowed size"}}
+
+      {:error, _} ->
+        {:error, {:invalid_request, "uploaded file unavailable"}}
+    end
+  end
+
+  defp read_upload_part(binary) when is_binary(binary) do
+    if byte_size(binary) <= @max_upload_bytes do
+      {:ok, [{:file, {binary, filename: "audio.mp3", content_type: "audio/mpeg"}}]}
+    else
+      {:error, {:invalid_request, "uploaded file exceeds maximum allowed size"}}
+    end
+  end
+
+  defp read_upload_part(_), do: {:ok, []}
 
   defp endpoint_url(deployment, path) do
     base =

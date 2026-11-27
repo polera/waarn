@@ -2,6 +2,8 @@ defmodule Warn.Cache do
   use GenServer
 
   @table :warn_response_cache
+  @sweep_interval_ms 60_000
+  @max_ets_entries 10_000
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -17,6 +19,7 @@ defmodule Warn.Cache do
       write_concurrency: true
     ])
 
+    schedule_sweep()
     {:ok, %{}}
   end
 
@@ -39,7 +42,7 @@ defmodule Warn.Cache do
     Map.get(Warn.Config.cache_settings(), :ttl_seconds, 300)
   end
 
-  def cache_key(endpoint, params) do
+  def cache_key(endpoint, params, opts \\ []) do
     canonical =
       params
       |> Map.take([
@@ -57,13 +60,19 @@ defmodule Warn.Cache do
       ])
       |> canonical_json()
 
-    digest = :crypto.hash(:sha256, "#{endpoint}:" <> canonical) |> Base.encode16(case: :lower)
+    scope = principal_scope(Keyword.get(opts, :principal))
+    guardrail_fp = guardrails_fingerprint()
+
+    digest =
+      :crypto.hash(:sha256, "#{endpoint}:#{scope}:#{guardrail_fp}:" <> canonical)
+      |> Base.encode16(case: :lower)
+
     "cache:#{endpoint}:#{digest}"
   end
 
   def get(endpoint, params, opts \\ []) do
     if enabled?() and not Keyword.get(opts, :no_cache, false) do
-      key = cache_key(endpoint, params)
+      key = cache_key(endpoint, params, opts)
 
       case fetch_raw(key) do
         {:ok, value} ->
@@ -81,7 +90,7 @@ defmodule Warn.Cache do
 
   def put(endpoint, params, response, opts \\ []) do
     if enabled?() and not Keyword.get(opts, :no_store, false) do
-      key = cache_key(endpoint, params)
+      key = cache_key(endpoint, params, opts)
       ttl = ttl_seconds()
       store_raw(key, response, ttl)
     end
@@ -96,6 +105,49 @@ defmodule Warn.Cache do
   def put_raw(key, value, ttl) when is_binary(key) and is_integer(ttl) and ttl > 0 do
     store_raw(key, value, ttl)
     :ok
+  end
+
+  def sweep_expired do
+    now = System.monotonic_time(:second)
+
+    :ets.tab2list(@table)
+    |> Enum.each(fn
+      {key, _encoded, expires_at} when expires_at <= now -> :ets.delete(@table, key)
+      _ -> :ok
+    end)
+
+    :ok
+  end
+
+  @impl true
+  def handle_info(:sweep, state) do
+    sweep_expired()
+    schedule_sweep()
+    {:noreply, state}
+  end
+
+  defp schedule_sweep do
+    Process.send_after(self(), :sweep, @sweep_interval_ms)
+  end
+
+  defp principal_scope(nil), do: "anon"
+  defp principal_scope(%{type: :master}), do: "master"
+
+  defp principal_scope(%{type: :virtual_key} = principal) do
+    org = principal[:organization_id] || ""
+    team = principal[:team_id] || ""
+    user = principal[:user_id] || ""
+    "org:#{org}:team:#{team}:user:#{user}:key:#{principal.id}"
+  end
+
+  defp principal_scope(_), do: "anon"
+
+  defp guardrails_fingerprint do
+    Warn.Config.guardrails()
+    |> :erlang.term_to_binary()
+    |> then(&:crypto.hash(:sha256, &1))
+    |> Base.encode16(case: :lower)
+    |> binary_part(0, 12)
   end
 
   defp fetch_raw(key) do
@@ -117,19 +169,30 @@ defmodule Warn.Cache do
 
     case Process.whereis(Warn.Valkey) do
       nil ->
-        expires_at = System.monotonic_time(:second) + ttl
-        :ets.insert(@table, {key, encoded, expires_at})
+        insert_ets(key, encoded, ttl)
 
       conn ->
         case Redix.command(conn, ["SETEX", key, ttl, encoded]) do
-          {:ok, _} ->
-            :ok
-
-          _ ->
-            expires_at = System.monotonic_time(:second) + ttl
-            :ets.insert(@table, {key, encoded, expires_at})
+          {:ok, _} -> :ok
+          _ -> insert_ets(key, encoded, ttl)
         end
     end
+  end
+
+  defp insert_ets(key, encoded, ttl) do
+    if :ets.info(@table, :size) >= @max_ets_entries do
+      sweep_expired()
+
+      if :ets.info(@table, :size) >= @max_ets_entries do
+        case :ets.first(@table) do
+          :"$end_of_table" -> :ok
+          oldest -> :ets.delete(@table, oldest)
+        end
+      end
+    end
+
+    expires_at = System.monotonic_time(:second) + ttl
+    :ets.insert(@table, {key, encoded, expires_at})
   end
 
   defp fetch_ets(key) do

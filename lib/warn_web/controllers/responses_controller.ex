@@ -2,6 +2,8 @@ defmodule WarnWeb.ResponsesController do
   use Phoenix.Controller, formats: [:json]
   use OpenApiSpex.ControllerSpecs
 
+  require Logger
+
   alias WarnWeb.Schemas.{ErrorResponse, ResponsesRequest, ResponsesResponse}
 
   operation(:create,
@@ -30,15 +32,37 @@ defmodule WarnWeb.ResponsesController do
         |> put_status(404)
         |> json(%{error: %{message: "model not found", type: "invalid_request_error"}})
 
+      {:error, :model_not_allowed} ->
+        conn
+        |> put_status(403)
+        |> json(%{
+          error: %{message: "model not allowed for this api key", type: "permission_error"}
+        })
+
+      {:error, {:guardrail_blocked, message}} ->
+        conn
+        |> put_status(400)
+        |> json(%{error: %{message: message, type: "guardrail_blocked"}})
+
       {:error, {:upstream_error, status, body}} ->
+        Logger.warning("upstream responses error status=#{status} body=#{inspect(body)}")
+
+        msg =
+          case body do
+            %{"error" => %{"message" => m}} when is_binary(m) -> m
+            _ -> "upstream provider returned an error"
+          end
+
         conn
         |> put_status(status)
-        |> json(%{error: %{message: inspect(body), type: "upstream_error"}})
+        |> json(%{error: %{message: msg, type: "upstream_error"}})
 
       {:error, reason} ->
+        Logger.warning("responses gateway error: #{inspect(reason)}")
+
         conn
         |> put_status(502)
-        |> json(%{error: %{message: inspect(reason), type: "gateway_error"}})
+        |> json(%{error: %{message: "upstream provider request failed", type: "gateway_error"}})
     end
   end
 

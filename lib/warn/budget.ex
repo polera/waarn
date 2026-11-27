@@ -1,10 +1,14 @@
 defmodule Warn.Budget do
   use GenServer
 
+  require Logger
+
   alias Warn.Budget.Pricing
+  alias Warn.Queries.SpendLogs
   alias Warn.SpendLogger
 
   @table :warn_budget_spend
+  @micro_scale 1_000_000
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -33,6 +37,7 @@ defmodule Warn.Budget do
 
   def check_budget(principal) do
     with :ok <- check_cap({:key, principal.id}, principal[:max_budget_usd]),
+         :ok <- check_user_cap(principal[:user_id]),
          :ok <- check_team_cap(principal[:team_id]),
          :ok <- check_org_cap(principal[:organization_id]) do
       :ok
@@ -41,7 +46,7 @@ defmodule Warn.Budget do
 
   def current_spend(scope_key) do
     case :ets.lookup(@table, scope_key) do
-      [{_, total}] -> total
+      [{_, micro}] when is_integer(micro) -> micro / @micro_scale
       [] -> 0.0
     end
   end
@@ -61,6 +66,7 @@ defmodule Warn.Budget do
 
     if is_map(principal) and principal[:type] == :virtual_key do
       add_spend({:key, principal.id}, spend_usd)
+      if principal[:user_id], do: add_spend({:user, principal.user_id}, spend_usd)
       if principal[:team_id], do: add_spend({:team, principal.team_id}, spend_usd)
       if principal[:organization_id], do: add_spend({:org, principal.organization_id}, spend_usd)
     end
@@ -88,12 +94,46 @@ defmodule Warn.Budget do
 
     :telemetry.execute(
       [:warn, :budget, :recorded],
-      %{total_tokens: total_tokens, spend_microusd: round(spend_usd * 1_000_000)},
+      %{total_tokens: total_tokens, spend_microusd: round(spend_usd * @micro_scale)},
       %{provider: provider, model: model_name}
     )
 
     entry
   end
+
+  def hydrate_from_repo do
+    if Process.whereis(Warn.Repo) != nil do
+      hydrate_scope(&SpendLogs.sum_spend_all_keys/1, :api_key_id, :key)
+      hydrate_scope(&SpendLogs.sum_spend_all_teams/1, :team_id, :team)
+      hydrate_scope(&SpendLogs.sum_spend_all_users/1, :user_id, :user)
+      hydrate_scope(&SpendLogs.sum_spend_all_orgs/1, :organization_id, :org)
+    end
+
+    :ok
+  end
+
+  defp hydrate_scope(query_fun, id_col, scope_tag) do
+    case query_fun.([]) do
+      {:ok, rows} ->
+        Enum.each(rows, fn row ->
+          with {:ok, uuid} <- load_uuid(Map.get(row, id_col)),
+               micro when micro > 0 <- to_micro(Map.get(row, :total_spend_usd)) do
+            :ets.insert(@table, {{scope_tag, uuid}, micro})
+          end
+        end)
+
+      {:error, reason} ->
+        Logger.error("budget hydration failed for #{scope_tag}: #{inspect(reason)}")
+    end
+  end
+
+  defp load_uuid(<<_::128>> = bin), do: Ecto.UUID.load(bin)
+  defp load_uuid(str) when is_binary(str), do: {:ok, str}
+  defp load_uuid(_), do: :error
+
+  defp to_micro(%Decimal{} = d), do: d |> Decimal.to_float() |> to_micro()
+  defp to_micro(val) when is_number(val) and val > 0, do: max(round(val * @micro_scale), 1)
+  defp to_micro(_), do: 0
 
   defp check_cap(_scope_key, nil), do: :ok
 
@@ -102,6 +142,15 @@ defmodule Warn.Budget do
       {:error, :budget_exceeded}
     else
       :ok
+    end
+  end
+
+  defp check_user_cap(nil), do: :ok
+
+  defp check_user_cap(user_id) do
+    case Warn.Auth.get_user(user_id) do
+      nil -> :ok
+      user -> check_cap({:user, user_id}, user.max_budget_usd)
     end
   end
 
@@ -123,7 +172,7 @@ defmodule Warn.Budget do
     end
   end
 
-  defp add_spend(scope_key, amount) when amount > 0 do
+  defp add_spend(scope_key, amount) when is_number(amount) and amount > 0 do
     apply_remote_spend(scope_key, amount)
     Warn.Cluster.broadcast({:spend_add, scope_key, amount})
     :ok
@@ -131,9 +180,9 @@ defmodule Warn.Budget do
 
   defp add_spend(_scope_key, _amount), do: :ok
 
-  def apply_remote_spend(scope_key, amount) when amount > 0 do
-    prev = current_spend(scope_key)
-    :ets.insert(@table, {scope_key, Float.round(prev + amount, 8)})
+  def apply_remote_spend(scope_key, amount) when is_number(amount) and amount > 0 do
+    micro = max(round(amount * @micro_scale), 1)
+    :ets.update_counter(@table, scope_key, {2, micro}, {scope_key, 0})
     :ok
   end
 

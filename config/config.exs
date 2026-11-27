@@ -21,13 +21,12 @@ config :warn, WarnWeb.OpsEndpoint,
     formats: [json: WarnWeb.ErrorJSON],
     layout: false
   ],
-  pubsub_server: Warn.PubSub,
-  live_view: [signing_salt: "warn_lv_salt"]
+  pubsub_server: Warn.PubSub
 
 config :phoenix, :json_library, Jason
 
 config :logger, :console,
   format: "$time $metadata[$level] $message\n",
-  metadata: [:request_id, :trace_id]
+  metadata: [:request_id, :trace_id, :audit, :audit_action]
 
 import_config "#{config_env()}.exs"

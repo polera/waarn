@@ -13,12 +13,16 @@ defmodule WarnWeb.KeysLive do
 
   @impl true
   def handle_event("generate", params, socket) do
-    {:ok, created} = Auth.generate_key(normalize_key_params(params))
+    case Auth.generate_key(normalize_key_params(params)) do
+      {:ok, created} ->
+        {:noreply,
+         socket
+         |> assign(generated_key: created.key, notice: nil)
+         |> reload()}
 
-    {:noreply,
-     socket
-     |> assign(generated_key: created.key, notice: nil)
-     |> reload()}
+      {:error, reason} ->
+        {:noreply, assign(socket, notice: format_error(reason))}
+    end
   end
 
   @impl true
@@ -48,6 +52,9 @@ defmodule WarnWeb.KeysLive do
 
       {:error, :not_found} ->
         {:noreply, socket |> assign(editing_key: nil, notice: "Key not found") |> reload()}
+
+      {:error, reason} ->
+        {:noreply, assign(socket, notice: format_error(reason))}
     end
   end
 
@@ -295,4 +302,8 @@ defmodule WarnWeb.KeysLive do
   defp format_usd(val), do: :erlang.float_to_binary(val * 1.0, decimals: 6)
   defp format_cap(nil), do: "∞"
   defp format_cap(cap), do: "$" <> :erlang.float_to_binary(cap * 1.0, decimals: 2)
+
+  defp format_error(:invalid_budget), do: "Budget must be non-negative"
+  defp format_error(:invalid_limit), do: "Rate limit must be non-negative"
+  defp format_error(_), do: "Unable to save virtual key"
 end

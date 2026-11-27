@@ -2,6 +2,8 @@ defmodule WarnWeb.ChatController do
   use Phoenix.Controller, formats: [:json]
   use OpenApiSpex.ControllerSpecs
 
+  require Logger
+
   alias WarnWeb.Schemas.{ChatCompletionRequest, ChatCompletionResponse, ErrorResponse}
 
   operation(:create,
@@ -132,7 +134,15 @@ defmodule WarnWeb.ChatController do
     |> json(%{error: %{message: "model not found", type: "invalid_request_error"}})
   end
 
+  defp render_error(conn, :model_not_allowed) do
+    conn
+    |> put_status(403)
+    |> json(%{error: %{message: "model not allowed for this api key", type: "permission_error"}})
+  end
+
   defp render_error(conn, {:upstream_error, status, body}) do
+    Logger.warning("upstream chat error status=#{status} body=#{inspect(body)}")
+
     conn
     |> put_status(status)
     |> json(%{error: %{message: format_upstream(body), type: "upstream_error"}})
@@ -145,25 +155,32 @@ defmodule WarnWeb.ChatController do
   end
 
   defp render_error(conn, {:config_error, message}) do
+    Logger.warning("chat config error: #{message}")
+
     conn
     |> put_status(500)
-    |> json(%{error: %{message: message, type: "configuration_error"}})
+    |> json(%{error: %{message: "provider configuration error", type: "configuration_error"}})
   end
 
   defp render_error(conn, reason) do
+    Logger.warning("chat gateway error: #{inspect(reason)}")
+
     conn
     |> put_status(502)
-    |> json(%{error: %{message: format_reason(reason), type: "gateway_error"}})
+    |> json(%{error: %{message: "upstream provider request failed", type: "gateway_error"}})
   end
 
-  defp format_upstream(%{"error" => %{"message" => msg}}), do: msg
-  defp format_upstream(body) when is_binary(body), do: body
-  defp format_upstream(body), do: inspect(body)
+  defp format_upstream(%{"error" => %{"message" => msg}}) when is_binary(msg), do: msg
+  defp format_upstream(_body), do: "upstream provider returned an error"
 
   defp format_reason({:upstream_error, status, body}),
     do: "upstream #{status}: #{format_upstream(body)}"
 
-  defp format_reason({:transport_error, reason}), do: "transport error: #{inspect(reason)}"
-  defp format_reason({:config_error, message}), do: message
-  defp format_reason(reason), do: inspect(reason)
+  defp format_reason({:guardrail_blocked, message}), do: message
+  defp format_reason(:model_not_allowed), do: "model not allowed for this api key"
+
+  defp format_reason(reason) do
+    Logger.warning("chat stream error: #{inspect(reason)}")
+    "upstream provider request failed"
+  end
 end

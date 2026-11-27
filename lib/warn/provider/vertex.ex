@@ -1,6 +1,10 @@
 defmodule Warn.Provider.Vertex do
   @behaviour Warn.Provider
 
+  require Logger
+
+  alias Warn.Security
+
   @cloud_platform_scope "https://www.googleapis.com/auth/cloud-platform"
 
   @impl true
@@ -523,21 +527,27 @@ defmodule Warn.Provider.Vertex do
   end
 
   defp fetch_access_token(%{credentials_file: path}) when is_binary(path) and path != "" do
-    with {:ok, raw} <- File.read(path),
+    with {:ok, safe_path} <- Security.validate_credentials_path(path),
+         {:ok, raw} <- File.read(safe_path),
          {:ok, creds} <- Jason.decode(raw),
          {:ok, %{token: token}} <-
            Goth.Token.fetch(%{source: {:service_account, creds, scopes: [@cloud_platform_scope]}}) do
       {:ok, token}
     else
       {:error, reason} ->
-        {:error, {:config_error, "vertex credentials error: #{inspect(reason)}"}}
+        Logger.warning("vertex credentials error: #{inspect(reason)}")
+        {:error, {:config_error, "vertex credentials unavailable or invalid"}}
     end
   end
 
   defp fetch_access_token(_deployment) do
     case Goth.Token.fetch(%{source: {:default, scopes: [@cloud_platform_scope]}}) do
-      {:ok, %{token: token}} -> {:ok, token}
-      {:error, reason} -> {:error, {:config_error, "vertex adc auth error: #{inspect(reason)}"}}
+      {:ok, %{token: token}} ->
+        {:ok, token}
+
+      {:error, reason} ->
+        Logger.warning("vertex adc auth error: #{inspect(reason)}")
+        {:error, {:config_error, "vertex authentication failed"}}
     end
   end
 

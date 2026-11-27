@@ -1,6 +1,8 @@
 defmodule Warn.SpendLogger do
   use GenServer
 
+  require Logger
+
   alias Warn.Queries.SpendLogs
 
   @table :warn_spend_logs_buffer
@@ -62,18 +64,10 @@ defmodule Warn.SpendLogger do
             entry = normalize_db_row(row)
             seq = System.unique_integer([:monotonic, :positive])
             :ets.insert(@table, {seq, entry})
-
-            if entry.api_key_id do
-              Warn.Budget.apply_remote_spend({:key, entry.api_key_id}, entry.spend_usd)
-            end
-
-            if entry.team_id do
-              Warn.Budget.apply_remote_spend({:team, entry.team_id}, entry.spend_usd)
-            end
           end)
 
-        _ ->
-          :ok
+        {:error, reason} ->
+          Logger.error("spend_logs hydration failed: #{inspect(reason)}")
       end
     end
 
@@ -120,7 +114,8 @@ defmodule Warn.SpendLogger do
         try do
           SpendLogs.insert_spend_log(dump_uuids(entry))
         rescue
-          _ -> :ok
+          err ->
+            Logger.error("spend_logs flush failed: #{Exception.message(err)}")
         end
       end)
     end

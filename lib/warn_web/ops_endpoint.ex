@@ -1,15 +1,20 @@
 defmodule WarnWeb.OpsEndpoint do
   use Phoenix.Endpoint, otp_app: :warn
 
-  @session_options [
-    store: :cookie,
-    key: "_warn_admin_session",
-    signing_salt: "warn_admin_salt",
-    same_site: "Lax"
-  ]
+  def session_options do
+    [
+      store: :cookie,
+      key: "_warn_admin_session",
+      signing_salt: Application.get_env(:warn, :session_signing_salt, "warn_admin_salt"),
+      same_site: "Lax",
+      http_only: true,
+      secure: Application.get_env(:warn, :session_cookie_secure, false),
+      max_age: 86_400
+    ]
+  end
 
   socket "/live", Phoenix.LiveView.Socket,
-    websocket: [connect_info: [session: @session_options]],
+    websocket: [connect_info: [session: {__MODULE__, :session_options, []}]],
     longpoll: false
 
   plug Plug.Static,
@@ -37,10 +42,15 @@ defmodule WarnWeb.OpsEndpoint do
   plug Plug.Parsers,
     parsers: [:urlencoded, :multipart, :json],
     pass: ["*/*"],
+    length: 2_000_000,
     json_decoder: Phoenix.json_library()
 
   plug Plug.MethodOverride
   plug Plug.Head
-  plug Plug.Session, @session_options
+  plug :runtime_session
   plug WarnWeb.OpsRouter
+
+  defp runtime_session(conn, _opts) do
+    Plug.Session.call(conn, Plug.Session.init(session_options()))
+  end
 end

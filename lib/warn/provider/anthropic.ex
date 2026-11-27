@@ -33,7 +33,10 @@ defmodule Warn.Provider.Anthropic do
       if resp.status in 200..299 do
         buffer = Req.Response.get_private(resp, :sse_buffer, "") <> chunk
         current_acc = Req.Response.get_private(resp, :stream_acc, acc)
-        stream_state = Req.Response.get_private(resp, :anthropic_state, %{tool_index: -1})
+
+        stream_state =
+          Req.Response.get_private(resp, :anthropic_state, %{tool_index: -1, input_tokens: 0})
+
         {events, rest} = split_sse_events(buffer)
 
         result =
@@ -191,6 +194,14 @@ defmodule Warn.Provider.Anthropic do
       "data: " <> json_str ->
         case Jason.decode(json_str) do
           {:ok,
+           %{
+             "type" => "message_start",
+             "message" => %{"usage" => %{"input_tokens" => input_tokens}}
+           }}
+          when is_integer(input_tokens) ->
+            {[], %{state | input_tokens: input_tokens}}
+
+          {:ok,
            %{"type" => "content_block_start", "content_block" => %{"type" => "tool_use"} = block}} ->
             next_idx = state.tool_index + 1
 
@@ -252,11 +263,13 @@ defmodule Warn.Provider.Anthropic do
 
             chunk =
               case payload["usage"] do
-                %{"output_tokens" => out} ->
+                %{"output_tokens" => out} when is_integer(out) ->
+                  inp = state.input_tokens
+
                   Map.put(chunk, "usage", %{
-                    "prompt_tokens" => 0,
+                    "prompt_tokens" => inp,
                     "completion_tokens" => out,
-                    "total_tokens" => out
+                    "total_tokens" => inp + out
                   })
 
                 _ ->

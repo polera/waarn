@@ -3,6 +3,8 @@ defmodule Warn.RateLimit do
 
   @table :warn_rate_limit
   @window_seconds 60
+  @sweep_interval_ms 60_000
+  @login_rpm_limit 10
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -18,6 +20,7 @@ defmodule Warn.RateLimit do
       write_concurrency: true
     ])
 
+    schedule_sweep()
     {:ok, %{}}
   end
 
@@ -25,6 +28,20 @@ defmodule Warn.RateLimit do
     :ets.delete_all_objects(@table)
     :ok
   end
+
+  def check_login_rate(client_ip) when is_binary(client_ip) do
+    bucket = current_bucket()
+    key = "login:#{client_ip}:#{bucket}"
+    count = increment_counter(key, 1)
+
+    if count <= @login_rpm_limit do
+      :ok
+    else
+      {:error, {:rate_limited, :login, retry_after_seconds()}}
+    end
+  end
+
+  def check_login_rate(_), do: :ok
 
   def check_limits(%{type: :master}), do: :ok
   def check_limits(nil), do: :ok
@@ -78,6 +95,39 @@ defmodule Warn.RateLimit do
     _ = increment_counter(key, tokens)
     :ok
   end
+
+  def sweep_expired do
+    cutoff = current_bucket() - 1
+
+    :ets.tab2list(@table)
+    |> Enum.each(fn {key, _count} ->
+      if expired_bucket_key?(key, cutoff) do
+        :ets.delete(@table, key)
+      end
+    end)
+
+    :ok
+  end
+
+  @impl true
+  def handle_info(:sweep, state) do
+    sweep_expired()
+    schedule_sweep()
+    {:noreply, state}
+  end
+
+  defp schedule_sweep do
+    Process.send_after(self(), :sweep, @sweep_interval_ms)
+  end
+
+  defp expired_bucket_key?(key, cutoff) when is_binary(key) do
+    case key |> String.split(":") |> List.last() |> Integer.parse() do
+      {bucket, ""} -> bucket < cutoff
+      _ -> false
+    end
+  end
+
+  defp expired_bucket_key?(_, _), do: false
 
   defp effective_rpm_limit(principal) do
     principal[:rpm_limit] || team_limit(principal[:team_id], :rpm_limit)

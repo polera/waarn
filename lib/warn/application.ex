@@ -40,7 +40,17 @@ defmodule Warn.Application do
   defp valkey_children do
     case Application.get_env(:warn, :valkey_url) do
       url when is_binary(url) and url != "" ->
-        [{Redix, {url, [name: Warn.Valkey]}}]
+        opts = [name: Warn.Valkey]
+
+        opts =
+          if Application.get_env(:warn, :valkey_ssl, false) or
+               String.starts_with?(url, "rediss://") do
+            Keyword.put(opts, :ssl, true)
+          else
+            opts
+          end
+
+        [{Redix, {url, opts}}]
 
       _ ->
         []
@@ -56,6 +66,7 @@ defmodule Warn.Application do
            Ecto.Migrator.run(Warn.Repo, :up, all: true)
            Warn.Auth.hydrate_from_repo()
            Warn.Credentials.hydrate_from_repo()
+           Warn.Budget.hydrate_from_repo()
            Warn.SpendLogger.hydrate_from_repo()
          end}
       ]

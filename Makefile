@@ -1,7 +1,7 @@
 CONTAINER_TOOL ?= podman
 COMPOSE_TOOL ?= podman-compose
 
-.PHONY: deps compile test format format-check check migrate run build-image up down site-build site-serve clean
+.PHONY: deps compile test format format-check audit check migrate run build-image up down site-build site-serve clean
 
 deps:
 	mix deps.get
@@ -18,7 +18,11 @@ format:
 format-check:
 	mix format --check-formatted
 
-check: format-check compile test
+audit:
+	mix hex.audit
+	mix sobelow --config
+
+check: format-check compile test audit
 
 migrate:
 	mix ecto.migrate

@@ -10,8 +10,10 @@ defmodule WarnWeb.AdminController do
   )
 
   def generate_key(conn, params) do
-    {:ok, key} = Auth.generate_key(params)
-    json(conn, serialize_record(key))
+    case Auth.generate_key(params) do
+      {:ok, key} -> json(conn, serialize_record(key))
+      {:error, reason} -> render_error(conn, reason)
+    end
   end
 
   operation(:key_info,
@@ -19,7 +21,7 @@ defmodule WarnWeb.AdminController do
     responses: [ok: {"Key info", "application/json", %OpenApiSpex.Schema{type: :object}}]
   )
 
-  def key_info(conn, %{"key" => key_ref}) do
+  def key_info(conn, %{"key" => key_ref}) when is_binary(key_ref) and key_ref != "" do
     case Auth.get_key_info(key_ref) do
       {:ok, record} ->
         spend = Budget.current_spend({:key, record.id})
@@ -29,15 +31,13 @@ defmodule WarnWeb.AdminController do
           record |> Map.delete(:key_hash) |> Map.put(:spend_usd, spend) |> serialize_record()
         )
 
-      {:error, :not_found} ->
-        conn |> put_status(404) |> json(%{error: %{message: "key not found", type: "not_found"}})
+      {:error, reason} ->
+        render_error(conn, reason)
     end
   end
 
   def key_info(conn, _params) do
-    conn
-    |> put_status(400)
-    |> json(%{error: %{message: "missing key parameter", type: "invalid_request_error"}})
+    bad_request(conn, "missing key parameter")
   end
 
   operation(:update_key,
@@ -45,14 +45,18 @@ defmodule WarnWeb.AdminController do
     responses: [ok: {"Updated key", "application/json", %OpenApiSpex.Schema{type: :object}}]
   )
 
-  def update_key(conn, %{"key" => key_ref} = params) do
+  def update_key(conn, %{"key" => key_ref} = params) when is_binary(key_ref) and key_ref != "" do
     case Auth.update_key(key_ref, params) do
       {:ok, updated} ->
         json(conn, updated |> Map.delete(:key_hash) |> serialize_record())
 
-      {:error, :not_found} ->
-        conn |> put_status(404) |> json(%{error: %{message: "key not found", type: "not_found"}})
+      {:error, reason} ->
+        render_error(conn, reason)
     end
+  end
+
+  def update_key(conn, _params) do
+    bad_request(conn, "missing key parameter")
   end
 
   operation(:delete_key,
@@ -60,14 +64,15 @@ defmodule WarnWeb.AdminController do
     responses: [ok: {"Deleted", "application/json", %OpenApiSpex.Schema{type: :object}}]
   )
 
-  def delete_key(conn, %{"key" => key_ref}) do
+  def delete_key(conn, %{"key" => key_ref}) when is_binary(key_ref) and key_ref != "" do
     case Auth.delete_key(key_ref) do
-      :ok ->
-        json(conn, %{deleted: true})
-
-      {:error, :not_found} ->
-        conn |> put_status(404) |> json(%{error: %{message: "key not found", type: "not_found"}})
+      :ok -> json(conn, %{deleted: true})
+      {:error, reason} -> render_error(conn, reason)
     end
+  end
+
+  def delete_key(conn, _params) do
+    bad_request(conn, "missing key parameter")
   end
 
   operation(:create_organization,
@@ -76,8 +81,10 @@ defmodule WarnWeb.AdminController do
   )
 
   def create_organization(conn, params) do
-    {:ok, org} = Auth.create_organization(params)
-    json(conn, serialize_record(org))
+    case Auth.create_organization(params) do
+      {:ok, org} -> json(conn, serialize_record(org))
+      {:error, reason} -> render_error(conn, reason)
+    end
   end
 
   operation(:list_organizations,
@@ -95,16 +102,15 @@ defmodule WarnWeb.AdminController do
     responses: [ok: {"Organization", "application/json", %OpenApiSpex.Schema{type: :object}}]
   )
 
-  def update_organization(conn, %{"id" => id} = params) do
+  def update_organization(conn, %{"id" => id} = params) when is_binary(id) and id != "" do
     case Auth.update_organization(id, params) do
-      {:ok, org} ->
-        json(conn, serialize_record(org))
-
-      {:error, :not_found} ->
-        conn
-        |> put_status(404)
-        |> json(%{error: %{message: "organization not found", type: "not_found"}})
+      {:ok, org} -> json(conn, serialize_record(org))
+      {:error, reason} -> render_error(conn, reason)
     end
+  end
+
+  def update_organization(conn, _params) do
+    bad_request(conn, "missing id parameter")
   end
 
   operation(:delete_organization,
@@ -112,16 +118,15 @@ defmodule WarnWeb.AdminController do
     responses: [ok: {"Deleted", "application/json", %OpenApiSpex.Schema{type: :object}}]
   )
 
-  def delete_organization(conn, %{"id" => id}) do
+  def delete_organization(conn, %{"id" => id}) when is_binary(id) and id != "" do
     case Auth.delete_organization(id) do
-      :ok ->
-        json(conn, %{deleted: true})
-
-      {:error, :not_found} ->
-        conn
-        |> put_status(404)
-        |> json(%{error: %{message: "organization not found", type: "not_found"}})
+      :ok -> json(conn, %{deleted: true})
+      {:error, reason} -> render_error(conn, reason)
     end
+  end
+
+  def delete_organization(conn, _params) do
+    bad_request(conn, "missing id parameter")
   end
 
   operation(:create_team,
@@ -130,8 +135,10 @@ defmodule WarnWeb.AdminController do
   )
 
   def create_team(conn, params) do
-    {:ok, team} = Auth.create_team(params)
-    json(conn, serialize_record(team))
+    case Auth.create_team(params) do
+      {:ok, team} -> json(conn, serialize_record(team))
+      {:error, reason} -> render_error(conn, reason)
+    end
   end
 
   operation(:list_teams,
@@ -149,16 +156,15 @@ defmodule WarnWeb.AdminController do
     responses: [ok: {"Team", "application/json", %OpenApiSpex.Schema{type: :object}}]
   )
 
-  def update_team(conn, %{"id" => id} = params) do
+  def update_team(conn, %{"id" => id} = params) when is_binary(id) and id != "" do
     case Auth.update_team(id, params) do
-      {:ok, team} ->
-        json(conn, serialize_record(team))
-
-      {:error, :not_found} ->
-        conn
-        |> put_status(404)
-        |> json(%{error: %{message: "team not found", type: "not_found"}})
+      {:ok, team} -> json(conn, serialize_record(team))
+      {:error, reason} -> render_error(conn, reason)
     end
+  end
+
+  def update_team(conn, _params) do
+    bad_request(conn, "missing id parameter")
   end
 
   operation(:delete_team,
@@ -166,16 +172,15 @@ defmodule WarnWeb.AdminController do
     responses: [ok: {"Deleted", "application/json", %OpenApiSpex.Schema{type: :object}}]
   )
 
-  def delete_team(conn, %{"id" => id}) do
+  def delete_team(conn, %{"id" => id}) when is_binary(id) and id != "" do
     case Auth.delete_team(id) do
-      :ok ->
-        json(conn, %{deleted: true})
-
-      {:error, :not_found} ->
-        conn
-        |> put_status(404)
-        |> json(%{error: %{message: "team not found", type: "not_found"}})
+      :ok -> json(conn, %{deleted: true})
+      {:error, reason} -> render_error(conn, reason)
     end
+  end
+
+  def delete_team(conn, _params) do
+    bad_request(conn, "missing id parameter")
   end
 
   operation(:create_user,
@@ -184,8 +189,10 @@ defmodule WarnWeb.AdminController do
   )
 
   def create_user(conn, params) do
-    {:ok, user} = Auth.create_user(params)
-    json(conn, serialize_record(user))
+    case Auth.create_user(params) do
+      {:ok, user} -> json(conn, serialize_record(user))
+      {:error, reason} -> render_error(conn, reason)
+    end
   end
 
   operation(:list_users,
@@ -203,16 +210,15 @@ defmodule WarnWeb.AdminController do
     responses: [ok: {"User", "application/json", %OpenApiSpex.Schema{type: :object}}]
   )
 
-  def update_user(conn, %{"id" => id} = params) do
+  def update_user(conn, %{"id" => id} = params) when is_binary(id) and id != "" do
     case Auth.update_user(id, params) do
-      {:ok, user} ->
-        json(conn, serialize_record(user))
-
-      {:error, :not_found} ->
-        conn
-        |> put_status(404)
-        |> json(%{error: %{message: "user not found", type: "not_found"}})
+      {:ok, user} -> json(conn, serialize_record(user))
+      {:error, reason} -> render_error(conn, reason)
     end
+  end
+
+  def update_user(conn, _params) do
+    bad_request(conn, "missing id parameter")
   end
 
   operation(:delete_user,
@@ -220,16 +226,15 @@ defmodule WarnWeb.AdminController do
     responses: [ok: {"Deleted", "application/json", %OpenApiSpex.Schema{type: :object}}]
   )
 
-  def delete_user(conn, %{"id" => id}) do
+  def delete_user(conn, %{"id" => id}) when is_binary(id) and id != "" do
     case Auth.delete_user(id) do
-      :ok ->
-        json(conn, %{deleted: true})
-
-      {:error, :not_found} ->
-        conn
-        |> put_status(404)
-        |> json(%{error: %{message: "user not found", type: "not_found"}})
+      :ok -> json(conn, %{deleted: true})
+      {:error, reason} -> render_error(conn, reason)
     end
+  end
+
+  def delete_user(conn, _params) do
+    bad_request(conn, "missing id parameter")
   end
 
   operation(:spend_logs,
@@ -267,16 +272,15 @@ defmodule WarnWeb.AdminController do
   def set_credential(conn, %{"name" => name, "provider" => provider} = params)
       when is_binary(name) and name != "" do
     secrets = Map.get(params, "secrets") || Map.drop(params, ["name", "provider"])
-    {:ok, summary} = Credentials.put_credential(name, provider, secrets)
-    json(conn, serialize_record(summary))
+
+    case Credentials.put_credential(name, provider, secrets) do
+      {:ok, summary} -> json(conn, serialize_record(summary))
+      {:error, reason} -> render_error(conn, reason)
+    end
   end
 
   def set_credential(conn, _params) do
-    conn
-    |> put_status(400)
-    |> json(%{
-      error: %{message: "name and provider are required", type: "invalid_request_error"}
-    })
+    bad_request(conn, "name and provider are required")
   end
 
   operation(:list_credentials,
@@ -296,9 +300,46 @@ defmodule WarnWeb.AdminController do
     responses: [ok: {"Deleted", "application/json", %OpenApiSpex.Schema{type: :object}}]
   )
 
-  def delete_credential(conn, %{"name" => name}) when is_binary(name) do
-    :ok = Credentials.delete_credential(name)
-    json(conn, %{deleted: true})
+  def delete_credential(conn, %{"name" => name}) when is_binary(name) and name != "" do
+    case Credentials.delete_credential(name) do
+      :ok -> json(conn, %{deleted: true})
+      {:error, reason} -> render_error(conn, reason)
+    end
+  end
+
+  def delete_credential(conn, _params) do
+    bad_request(conn, "missing name parameter")
+  end
+
+  defp render_error(conn, :not_found) do
+    conn |> put_status(404) |> json(%{error: %{message: "resource not found", type: "not_found"}})
+  end
+
+  defp render_error(conn, :duplicate_email) do
+    conn
+    |> put_status(409)
+    |> json(%{error: %{message: "email already exists", type: "conflict"}})
+  end
+
+  defp render_error(conn, :invalid_email), do: bad_request(conn, "valid email is required")
+  defp render_error(conn, :invalid_budget), do: bad_request(conn, "budget must be non-negative")
+
+  defp render_error(conn, :invalid_limit),
+    do: bad_request(conn, "rate limit must be non-negative")
+
+  defp render_error(conn, :invalid_credentials_path),
+    do: bad_request(conn, "credentials_file must reside within configured secrets directory")
+
+  defp render_error(conn, _reason) do
+    conn
+    |> put_status(500)
+    |> json(%{error: %{message: "internal storage error", type: "server_error"}})
+  end
+
+  defp bad_request(conn, message) do
+    conn
+    |> put_status(400)
+    |> json(%{error: %{message: message, type: "invalid_request_error"}})
   end
 
   defp serialize_record(map) when is_map(map) do

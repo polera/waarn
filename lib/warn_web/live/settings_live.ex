@@ -78,8 +78,19 @@ defmodule WarnWeb.SettingsLive do
     provider = String.trim(params["provider"] || "openai")
 
     if name != "" do
-      {:ok, _} = Credentials.put_credential(name, provider, credential_secrets(params))
-      {:noreply, socket |> assign(notice: "Credential #{name} saved") |> reload()}
+      case Credentials.put_credential(name, provider, credential_secrets(params)) do
+        {:ok, _} ->
+          {:noreply, socket |> assign(notice: "Credential #{name} saved") |> reload()}
+
+        {:error, :invalid_credentials_path} ->
+          {:noreply,
+           assign(socket,
+             notice: "GCP credentials path must reside within the configured secrets directory"
+           )}
+
+        {:error, _} ->
+          {:noreply, assign(socket, notice: "Unable to save credential")}
+      end
     else
       {:noreply, assign(socket, notice: "Credential name is required")}
     end
@@ -119,6 +130,15 @@ defmodule WarnWeb.SettingsLive do
          socket
          |> assign(editing_credential: nil, notice: "Credential #{name} not found")
          |> reload()}
+
+      {:error, :invalid_credentials_path} ->
+        {:noreply,
+         assign(socket,
+           notice: "GCP credentials path must reside within the configured secrets directory"
+         )}
+
+      {:error, _} ->
+        {:noreply, assign(socket, notice: "Unable to update credential")}
     end
   end
 

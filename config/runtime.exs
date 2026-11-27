@@ -4,28 +4,127 @@ if config_env() != :test do
   port = String.to_integer(System.get_env("PORT") || "4000")
   ops_port = String.to_integer(System.get_env("OPS_PORT") || "4001")
   host = System.get_env("PHX_HOST") || "localhost"
+  prod? = config_env() == :prod
+  allow_insecure_dev = System.get_env("WARN_ALLOW_INSECURE_DEV") == "true" or not prod?
 
   secret_key_base =
-    System.get_env("SECRET_KEY_BASE") ||
-      "warn_local_dev_secret_key_base_change_in_production_64_bytes_minimum_value"
+    case System.get_env("SECRET_KEY_BASE") do
+      val when is_binary(val) and byte_size(val) >= 64 ->
+        val
 
-  config :warn, WarnWeb.Endpoint,
-    url: [host: host, port: port],
-    http: [ip: {0, 0, 0, 0}, port: port],
-    secret_key_base: secret_key_base
+      _ when allow_insecure_dev ->
+        "warn_local_dev_secret_key_base_change_in_production_64_bytes_minimum_value"
 
-  config :warn, WarnWeb.OpsEndpoint,
-    url: [host: host, port: ops_port],
-    http: [ip: {0, 0, 0, 0}, port: ops_port],
-    secret_key_base: secret_key_base,
-    check_origin: false
+      _ ->
+        raise "SECRET_KEY_BASE must be set (>= 64 bytes) in production"
+    end
+
+  encryption_key =
+    case System.get_env("WARN_ENCRYPTION_KEY") do
+      val when is_binary(val) and val != "" ->
+        val
+
+      _ when allow_insecure_dev ->
+        "warn_local_dev_encryption_key"
+
+      _ ->
+        raise "WARN_ENCRYPTION_KEY must be set in production"
+    end
+
+  master_key =
+    case System.get_env("WARN_MASTER_KEY") do
+      val when is_binary(val) and val != "" ->
+        val
+
+      _ when allow_insecure_dev ->
+        nil
+
+      _ ->
+        raise "WARN_MASTER_KEY must be set in production (or set WARN_ALLOW_INSECURE_DEV=true for local dev)"
+    end
+
+  lv_signing_salt =
+    System.get_env("LIVE_VIEW_SIGNING_SALT") ||
+      :crypto.hash(:sha256, "lv:" <> secret_key_base)
+      |> Base.url_encode64(padding: false)
+      |> binary_part(0, 16)
+
+  session_signing_salt =
+    System.get_env("SESSION_SIGNING_SALT") ||
+      :crypto.hash(:sha256, "sess:" <> secret_key_base)
+      |> Base.url_encode64(padding: false)
+      |> binary_part(0, 16)
+
+  allowed_origins =
+    case System.get_env("WARN_ALLOWED_ORIGINS") do
+      val when is_binary(val) and val != "" ->
+        val
+        |> String.split(",", trim: true)
+        |> Enum.map(&String.trim/1)
+        |> Enum.reject(&(&1 == ""))
+
+      _ ->
+        [
+          "//#{host}:#{ops_port}",
+          "//#{host}",
+          "//localhost:#{ops_port}",
+          "//127.0.0.1:#{ops_port}"
+        ]
+        |> Enum.uniq()
+    end
+
+  session_cookie_secure =
+    case System.get_env("SESSION_COOKIE_SECURE") do
+      "true" -> true
+      "false" -> false
+      _ -> prod? and not allow_insecure_dev
+    end
+
+  allow_private_upstreams =
+    case System.get_env("WARN_ALLOW_PRIVATE_UPSTREAMS") do
+      "true" -> true
+      "false" -> false
+      _ -> allow_insecure_dev
+    end
+
+  config :warn,
+    master_key: master_key,
+    encryption_key: encryption_key,
+    allow_open_dev_mode: allow_insecure_dev,
+    allow_private_upstreams: allow_private_upstreams,
+    session_cookie_secure: session_cookie_secure,
+    session_signing_salt: session_signing_salt,
+    secrets_dir: System.get_env("WARN_SECRETS_DIR") || "/secrets",
+    ops_metrics_token: System.get_env("OPS_METRICS_TOKEN"),
+    valkey_ssl: System.get_env("VALKEY_SSL") == "true"
+
+  force_ssl_opts =
+    if System.get_env("FORCE_SSL") == "true" do
+      [force_ssl: [rewrite_on: [:x_forwarded_proto]]]
+    else
+      []
+    end
+
+  config :warn,
+         WarnWeb.Endpoint,
+         [
+           url: [host: host, port: port],
+           http: [ip: {0, 0, 0, 0}, port: port],
+           secret_key_base: secret_key_base
+         ] ++ force_ssl_opts
+
+  config :warn,
+         WarnWeb.OpsEndpoint,
+         [
+           url: [host: host, port: ops_port],
+           http: [ip: {0, 0, 0, 0}, port: ops_port],
+           secret_key_base: secret_key_base,
+           live_view: [signing_salt: lv_signing_salt],
+           check_origin: allowed_origins
+         ] ++ force_ssl_opts
 
   if config_path = System.get_env("WARN_CONFIG_PATH") do
     config :warn, config_path: config_path
-  end
-
-  if master_key = System.get_env("WARN_MASTER_KEY") do
-    config :warn, master_key: master_key
   end
 
   if valkey_url = System.get_env("VALKEY_URL") do
@@ -47,6 +146,13 @@ if config_env() != :test do
         ]
 
     "gossip" ->
+      cookie =
+        case System.get_env("RELEASE_COOKIE") do
+          val when is_binary(val) and val != "" -> val
+          _ when allow_insecure_dev -> "warn_cluster_cookie"
+          _ -> raise "RELEASE_COOKIE must be set when CLUSTER_STRATEGY=gossip in production"
+        end
+
       config :warn,
         cluster_topologies: [
           warn: [
@@ -54,12 +160,16 @@ if config_env() != :test do
             config: [
               port: String.to_integer(System.get_env("CLUSTER_GOSSIP_PORT") || "45892"),
               multicast_addr: System.get_env("CLUSTER_MULTICAST_ADDR") || "230.1.1.251",
-              secret: System.get_env("RELEASE_COOKIE") || "warn_cluster_cookie"
+              secret: cookie
             ]
           ]
         ]
 
     "epmd" ->
+      if prod? and not allow_insecure_dev and (System.get_env("RELEASE_COOKIE") || "") == "" do
+        raise "RELEASE_COOKIE must be set when CLUSTER_STRATEGY=epmd in production"
+      end
+
       hosts =
         (System.get_env("CLUSTER_HOSTS") || "")
         |> String.split(",", trim: true)
@@ -85,8 +195,18 @@ if config_env() != :test do
     config :warn,
       start_repo: true
 
-    config :warn, Warn.Repo,
+    repo_opts = [
       url: database_url,
       pool_size: String.to_integer(System.get_env("POOL_SIZE") || "10")
+    ]
+
+    repo_opts =
+      if System.get_env("DATABASE_SSL") == "true" do
+        Keyword.put(repo_opts, :ssl, verify: :verify_peer, cacerts: :public_key.cacerts_get())
+      else
+        repo_opts
+      end
+
+    config :warn, Warn.Repo, repo_opts
   end
 end
