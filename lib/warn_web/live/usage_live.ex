@@ -2,6 +2,7 @@ defmodule WarnWeb.UsageLive do
   use Phoenix.LiveView
 
   alias Warn.SpendLogger
+  alias WarnWeb.SpendFilters
 
   @impl true
   def mount(_params, _session, socket) do
@@ -9,7 +10,16 @@ defmodule WarnWeb.UsageLive do
       Phoenix.PubSub.subscribe(Warn.PubSub, "warn:spend")
     end
 
-    {:ok, socket |> assign(active_tab: :usage, filter_model: "") |> reload()}
+    {:ok,
+     socket
+     |> assign(active_tab: :usage, filters: SpendFilters.parse_params(%{}))
+     |> reload()}
+  end
+
+  @impl true
+  def handle_params(params, _uri, socket) do
+    filters = SpendFilters.parse_params(params)
+    {:noreply, socket |> assign(filters: filters) |> reload()}
   end
 
   @impl true
@@ -18,8 +28,38 @@ defmodule WarnWeb.UsageLive do
   end
 
   @impl true
-  def handle_event("filter", %{"model" => model}, socket) do
-    {:noreply, socket |> assign(filter_model: String.trim(model)) |> reload()}
+  def handle_event("filter", params, socket) do
+    updated = SpendFilters.from_form_params(socket.assigns.filters, params)
+    {:noreply, push_patch(socket, to: SpendFilters.patch_path("/usage", updated))}
+  end
+
+  @impl true
+  def handle_event("reset_filters", _params, socket) do
+    {:noreply, push_patch(socket, to: "/usage")}
+  end
+
+  @impl true
+  def handle_event("page", %{"page" => page}, socket) do
+    parsed_page =
+      case Integer.parse(to_string(page)) do
+        {n, ""} when n > 0 -> n
+        _ -> 1
+      end
+
+    updated = %{socket.assigns.filters | page: parsed_page}
+    {:noreply, push_patch(socket, to: SpendFilters.patch_path("/usage", updated))}
+  end
+
+  @impl true
+  def handle_event("per_page", %{"per_page" => per_page}, socket) do
+    parsed =
+      case Integer.parse(to_string(per_page)) do
+        {n, ""} when n in [25, 50, 100] -> n
+        _ -> 25
+      end
+
+    updated = %{socket.assigns.filters | per_page: parsed, page: 1}
+    {:noreply, push_patch(socket, to: SpendFilters.patch_path("/usage", updated))}
   end
 
   @impl true
@@ -28,87 +68,107 @@ defmodule WarnWeb.UsageLive do
     <div class="page">
       <div class="page-header">
         <h1>Usage &amp; Spend</h1>
-        <form phx-change="filter" class="inline-form">
-          <input name="model" value={@filter_model} placeholder="Filter by model..." />
-        </form>
+        <span class="muted">Filtered breakdown and audit trail</span>
       </div>
+
+      <SpendFilters.filter_bar filters={@filters} users={@users} />
 
       <section class="card">
         <h2>Spend by Model</h2>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Model</th><th>Requests</th><th>Tokens</th><th>Spend (USD)</th></tr></thead>
-            <tbody>
-              <%= for row <- @by_model do %>
+        <%= if @by_model == [] do %>
+          <p class="muted">No usage recorded for the selected filters.</p>
+        <% else %>
+          <div class="table-wrap">
+            <table>
+              <thead>
                 <tr>
-                  <td class="mono"><%= row.model %></td>
-                  <td class="mono"><%= row.requests %></td>
-                  <td class="mono"><%= row.tokens %></td>
-                  <td class="mono">$<%= :erlang.float_to_binary(row.spend * 1.0, decimals: 6) %></td>
+                  <th>Model</th>
+                  <th>Requests</th>
+                  <th>Tokens</th>
+                  <th>Spend (USD)</th>
                 </tr>
-              <% end %>
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                <%= for row <- @by_model do %>
+                  <tr>
+                    <td class="mono"><%= row.model %></td>
+                    <td class="mono"><%= row.requests %></td>
+                    <td class="mono"><%= row.tokens %></td>
+                    <td class="mono">$<%= :erlang.float_to_binary(row.spend * 1.0, decimals: 6) %></td>
+                  </tr>
+                <% end %>
+              </tbody>
+            </table>
+          </div>
+        <% end %>
       </section>
 
       <section class="card">
         <h2>Audit Logs</h2>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Model</th>
-                <th>Provider</th>
-                <th>Prompt / Completion</th>
-                <th>Latency</th>
-                <th>Spend</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              <%= for log <- @logs do %>
+        <%= if @logs == [] do %>
+          <p class="muted">No requests match the selected filters.</p>
+        <% else %>
+          <div class="table-wrap">
+            <table>
+              <thead>
                 <tr>
-                  <td class="mono"><%= Calendar.strftime(log.inserted_at, "%H:%M:%S") %></td>
-                  <td class="mono"><%= log.model_name %></td>
-                  <td><%= log.provider %></td>
-                  <td class="mono"><%= log.prompt_tokens %> / <%= log.completion_tokens %></td>
-                  <td class="mono"><%= log.latency_ms %>ms</td>
-                  <td class="mono">$<%= :erlang.float_to_binary(log.spend_usd * 1.0, decimals: 6) %></td>
-                  <td><span class={"pill pill-#{log.status}"}><%= log.status %></span></td>
+                  <th>Time (UTC)</th>
+                  <th>User</th>
+                  <th>Model</th>
+                  <th>Provider</th>
+                  <th>Prompt / Completion</th>
+                  <th>Latency</th>
+                  <th>Spend</th>
+                  <th>Status</th>
                 </tr>
-              <% end %>
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                <%= for log <- @logs do %>
+                  <tr>
+                    <td class="mono"><%= SpendFilters.format_timestamp(log.inserted_at) %></td>
+                    <td class="mono"><%= SpendFilters.format_log_user(log, @user_map, @key_map) %></td>
+                    <td class="mono"><%= log.model_name %></td>
+                    <td><%= log.provider %></td>
+                    <td class="mono"><%= log.prompt_tokens %> / <%= log.completion_tokens %></td>
+                    <td class="mono"><%= log.latency_ms %>ms</td>
+                    <td class="mono">$<%= :erlang.float_to_binary(log.spend_usd * 1.0, decimals: 6) %></td>
+                    <td><span class={"pill pill-#{log.status}"}><%= log.status %></span></td>
+                  </tr>
+                <% end %>
+              </tbody>
+            </table>
+          </div>
+          <SpendFilters.pagination_bar
+            page={@page}
+            total_pages={@total_pages}
+            total_count={@total_count}
+            per_page={@per_page}
+          />
+        <% end %>
       </section>
     </div>
     """
   end
 
   defp reload(socket) do
-    filter = socket.assigns.filter_model
+    users = SpendFilters.users()
 
-    logs =
-      SpendLogger.list_recent(200)
-      |> Enum.filter(fn log ->
-        filter == "" or String.contains?(log.model_name, filter)
-      end)
+    result =
+      socket.assigns.filters
+      |> SpendFilters.to_logger_opts(include_by_model: true)
+      |> SpendLogger.query()
 
-    by_model =
-      logs
-      |> Enum.group_by(& &1.model_name)
-      |> Enum.map(fn {model, entries} ->
-        %{
-          model: model,
-          requests: length(entries),
-          tokens: Enum.reduce(entries, 0, &(&1.total_tokens + &2)),
-          spend: Enum.reduce(entries, 0.0, &(&1.spend_usd + &2))
-        }
-      end)
-      |> Enum.sort_by(& &1.spend, :desc)
-
-    assign(socket, logs: logs, by_model: by_model)
+    assign(socket,
+      users: users,
+      user_map: SpendFilters.user_map(users),
+      key_map: SpendFilters.key_map(),
+      logs: result.entries,
+      by_model: result.by_model,
+      summary: result.summary,
+      page: result.page,
+      total_pages: result.total_pages,
+      total_count: result.total_count,
+      per_page: result.per_page
+    )
   end
 end

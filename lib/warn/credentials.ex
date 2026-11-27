@@ -196,8 +196,8 @@ defmodule Warn.Credentials do
                 provider: row.provider,
                 secrets: normalize_secrets(decoded),
                 key_preview: row.key_preview,
-                inserted_at: row.inserted_at,
-                updated_at: row.updated_at
+                inserted_at: normalize_datetime(row.inserted_at),
+                updated_at: normalize_datetime(row.updated_at)
               }
 
               :ets.insert(@table, {record.name, record})
@@ -374,4 +374,7 @@ defmodule Warn.Credentials do
   defp repo_started? do
     Process.whereis(Warn.Repo) != nil
   end
+
+  defp normalize_datetime(%NaiveDateTime{} = ndt), do: DateTime.from_naive!(ndt, "Etc/UTC")
+  defp normalize_datetime(val), do: val
 end

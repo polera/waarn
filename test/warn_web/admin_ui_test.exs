@@ -561,4 +561,130 @@ defmodule WarnWeb.AdminUITest do
 
     assert Config.classifier_settings().routes == %{}
   end
+
+  test "filters by user, model, and date range and paginates on DashboardLive and UsageLive", %{
+    conn: conn
+  } do
+    {:ok, alice} = Auth.create_user(%{"email" => "alice@example.com"})
+    {:ok, bob} = Auth.create_user(%{"email" => "bob@example.com"})
+    now = DateTime.utc_now()
+    ten_days_ago = DateTime.add(now, -10 * 86_400, :second)
+
+    for idx <- 1..27 do
+      SpendLogger.log(%{
+        id: Ecto.UUID.generate(),
+        request_id: "req-alice-#{idx}",
+        api_key_id: nil,
+        team_id: nil,
+        user_id: alice.id,
+        model_name: "openrouter-auto",
+        provider: "openrouter",
+        prompt_tokens: 10,
+        completion_tokens: 10,
+        total_tokens: 20,
+        spend_usd: 0.001,
+        latency_ms: 30,
+        status: "ok",
+        inserted_at: DateTime.add(now, -idx * 60, :second)
+      })
+    end
+
+    SpendLogger.log(%{
+      id: Ecto.UUID.generate(),
+      request_id: "req-bob-recent",
+      api_key_id: nil,
+      team_id: nil,
+      user_id: bob.id,
+      model_name: "claude-sonnet",
+      provider: "anthropic",
+      prompt_tokens: 50,
+      completion_tokens: 50,
+      total_tokens: 100,
+      spend_usd: 0.05,
+      latency_ms: 45,
+      status: "ok",
+      inserted_at: now
+    })
+
+    SpendLogger.log(%{
+      id: Ecto.UUID.generate(),
+      request_id: "req-old",
+      api_key_id: nil,
+      team_id: nil,
+      user_id: bob.id,
+      model_name: "legacy-model",
+      provider: "openai",
+      prompt_tokens: 5,
+      completion_tokens: 5,
+      total_tokens: 10,
+      spend_usd: 0.0005,
+      latency_ms: 15,
+      status: "ok",
+      inserted_at: ten_days_ago
+    })
+
+    {:ok, dash_view, dash_html} = live(conn, "/")
+    assert dash_html =~ "Showing 1–25 of 28"
+    assert dash_html =~ "Page 1 / 2"
+    refute dash_html =~ "legacy-model"
+
+    dash_page2 =
+      dash_view
+      |> element("button[phx-click='page'][phx-value-page='2']")
+      |> render_click()
+
+    assert dash_page2 =~ "Showing 26–28 of 28"
+    assert dash_page2 =~ "Page 2 / 2"
+
+    dash_all =
+      dash_view
+      |> form("form.filter-bar", %{"range" => "all", "user" => bob.id, "model" => ""})
+      |> render_change(%{"_target" => ["range"]})
+
+    assert dash_all =~ "bob@example.com"
+    assert dash_all =~ "legacy-model"
+    assert dash_all =~ "Showing 1–2 of 2"
+    assert dash_all =~ "$0.050500"
+    refute dash_all =~ "openrouter-auto"
+    refute has_element?(dash_view, "tbody td", "alice@example.com")
+
+    dash_reset =
+      dash_view
+      |> element("button[phx-click='reset_filters']")
+      |> render_click()
+
+    assert dash_reset =~ "Showing 1–25 of 28"
+
+    {:ok, usage_view, usage_html} = live(conn, "/usage")
+    assert usage_html =~ "Showing 1–25 of 28"
+    assert usage_html =~ "openrouter-auto"
+    assert usage_html =~ "claude-sonnet"
+    refute usage_html =~ "legacy-model"
+
+    old_day = Date.to_iso8601(DateTime.to_date(ten_days_ago))
+
+    usage_custom =
+      usage_view
+      |> form("form.filter-bar", %{"from" => old_day, "to" => old_day})
+      |> render_change(%{"_target" => ["from"]})
+
+    assert usage_custom =~ "legacy-model"
+    assert usage_custom =~ "Showing 1–1 of 1"
+    refute usage_custom =~ "openrouter-auto"
+
+    usage_per_page =
+      usage_view
+      |> element("button[phx-click='reset_filters']")
+      |> render_click()
+
+    assert usage_per_page =~ "Page 1 / 2"
+
+    usage_50 =
+      usage_view
+      |> form("form.per-page-form", %{"per_page" => "50"})
+      |> render_change()
+
+    assert usage_50 =~ "Showing 1–28 of 28"
+    assert usage_50 =~ "Page 1 / 1"
+  end
 end

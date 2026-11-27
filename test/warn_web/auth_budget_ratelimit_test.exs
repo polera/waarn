@@ -286,4 +286,41 @@ defmodule WarnWeb.AuthBudgetRateLimitTest do
     assert summary["total_requests"] >= 1
     assert summary["total_tokens"] >= 1500
   end
+
+  test "attributes requests made with a user virtual key to that user in spend logs", %{
+    bypass: bypass
+  } do
+    Bypass.expect_once(bypass, "POST", "/v1/chat/completions", fn upstream ->
+      upstream
+      |> Plug.Conn.put_resp_content_type("application/json")
+      |> Plug.Conn.resp(
+        200,
+        Jason.encode!(%{
+          "id" => "chatcmpl-user",
+          "object" => "chat.completion",
+          "model" => "gpt-4o",
+          "choices" => [%{"index" => 0, "message" => %{"role" => "assistant", "content" => "hi"}}],
+          "usage" => %{"prompt_tokens" => 12, "completion_tokens" => 8, "total_tokens" => 20}
+        })
+      )
+    end)
+
+    {:ok, user} = Auth.create_user(%{"email" => "attributed@acme.test"})
+    {:ok, %{id: key_id, key: vkey}} = Auth.generate_key(%{"user_id" => user.id})
+
+    conn =
+      build_conn()
+      |> put_req_header("authorization", "BEARER #{vkey}")
+      |> post("/v1/chat/completions", %{
+        "model" => "gpt-4o",
+        "messages" => [%{"role" => "user", "content" => "hello"}]
+      })
+
+    assert conn.status == 200
+
+    assert %{entries: [entry | _]} = SpendLogger.query(user_id: user.id)
+    assert entry.user_id == user.id
+    assert entry.api_key_id == key_id
+    assert %DateTime{} = entry.inserted_at
+  end
 end

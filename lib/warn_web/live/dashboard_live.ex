@@ -3,6 +3,7 @@ defmodule WarnWeb.DashboardLive do
 
   alias Warn.{Cluster, Config, SpendLogger}
   alias Warn.Router.DeploymentTracker
+  alias WarnWeb.SpendFilters
 
   @impl true
   def mount(_params, _session, socket) do
@@ -11,7 +12,51 @@ defmodule WarnWeb.DashboardLive do
       Phoenix.PubSub.subscribe(Warn.PubSub, "warn:cluster_ui")
     end
 
-    {:ok, load_dashboard(socket)}
+    {:ok,
+     socket
+     |> assign(active_tab: :dashboard, filters: SpendFilters.parse_params(%{}))
+     |> load_dashboard()}
+  end
+
+  @impl true
+  def handle_params(params, _uri, socket) do
+    filters = SpendFilters.parse_params(params)
+    {:noreply, socket |> assign(filters: filters) |> load_dashboard()}
+  end
+
+  @impl true
+  def handle_event("filter", params, socket) do
+    updated = SpendFilters.from_form_params(socket.assigns.filters, params)
+    {:noreply, push_patch(socket, to: SpendFilters.patch_path("/", updated))}
+  end
+
+  @impl true
+  def handle_event("reset_filters", _params, socket) do
+    {:noreply, push_patch(socket, to: "/")}
+  end
+
+  @impl true
+  def handle_event("page", %{"page" => page}, socket) do
+    parsed_page =
+      case Integer.parse(to_string(page)) do
+        {n, ""} when n > 0 -> n
+        _ -> 1
+      end
+
+    updated = %{socket.assigns.filters | page: parsed_page}
+    {:noreply, push_patch(socket, to: SpendFilters.patch_path("/", updated))}
+  end
+
+  @impl true
+  def handle_event("per_page", %{"per_page" => per_page}, socket) do
+    parsed =
+      case Integer.parse(to_string(per_page)) do
+        {n, ""} when n in [25, 50, 100] -> n
+        _ -> 25
+      end
+
+    updated = %{socket.assigns.filters | per_page: parsed, page: 1}
+    {:noreply, push_patch(socket, to: SpendFilters.patch_path("/", updated))}
   end
 
   @impl true
@@ -32,6 +77,8 @@ defmodule WarnWeb.DashboardLive do
         <h1>Dashboard</h1>
         <span class="muted">Live gateway overview</span>
       </div>
+
+      <SpendFilters.filter_bar filters={@filters} users={@users} />
 
       <div class="kpi-grid">
         <div class="card kpi">
@@ -75,6 +122,7 @@ defmodule WarnWeb.DashboardLive do
               <thead>
                 <tr>
                   <th>Time (UTC)</th>
+                  <th>User</th>
                   <th>Model</th>
                   <th>Provider</th>
                   <th>Tokens</th>
@@ -86,7 +134,8 @@ defmodule WarnWeb.DashboardLive do
               <tbody>
                 <%= for log <- @recent_logs do %>
                   <tr>
-                    <td class="mono"><%= Calendar.strftime(log.inserted_at, "%H:%M:%S") %></td>
+                    <td class="mono"><%= SpendFilters.format_timestamp(log.inserted_at) %></td>
+                    <td class="mono"><%= SpendFilters.format_log_user(log, @user_map, @key_map) %></td>
                     <td class="mono"><%= log.model_name %></td>
                     <td><%= log.provider %></td>
                     <td class="mono"><%= log.total_tokens %></td>
@@ -98,6 +147,12 @@ defmodule WarnWeb.DashboardLive do
               </tbody>
             </table>
           </div>
+          <SpendFilters.pagination_bar
+            page={@page}
+            total_pages={@total_pages}
+            total_count={@total_count}
+            per_page={@per_page}
+          />
         <% end %>
       </section>
     </div>
@@ -107,11 +162,20 @@ defmodule WarnWeb.DashboardLive do
   defp load_dashboard(socket) do
     deployments = Config.list_all_deployments()
     cooled = Enum.count(deployments, &DeploymentTracker.in_cooldown?(&1.id))
+    users = SpendFilters.users()
+    result = socket.assigns.filters |> SpendFilters.to_logger_opts() |> SpendLogger.query()
 
     assign(socket,
       active_tab: :dashboard,
-      summary: SpendLogger.summary(),
-      recent_logs: SpendLogger.list_recent(25),
+      users: users,
+      user_map: SpendFilters.user_map(users),
+      key_map: SpendFilters.key_map(),
+      summary: result.summary,
+      recent_logs: result.entries,
+      page: result.page,
+      total_pages: result.total_pages,
+      total_count: result.total_count,
+      per_page: result.per_page,
       total_deployments: length(deployments),
       healthy_count: length(deployments) - cooled,
       cluster_nodes: Cluster.nodes()

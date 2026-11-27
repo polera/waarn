@@ -14,13 +14,12 @@ defmodule Warn.Application do
         Warn.RateLimit,
         Warn.Cache,
         Warn.SpendLogger,
-        Warn.Budget,
-        Warn.Config,
-        Warn.Cluster
+        Warn.Budget
       ] ++
+        repo_children() ++
+        [Warn.Config, Warn.Cluster] ++
         cluster_children() ++
         valkey_children() ++
-        repo_children() ++
         [
           WarnWeb.Endpoint,
           WarnWeb.OpsEndpoint
@@ -61,19 +60,20 @@ defmodule Warn.Application do
     if Application.get_env(:warn, :start_repo, false) do
       [
         Warn.Repo,
-        {Task,
-         fn ->
-           Ecto.Migrator.run(Warn.Repo, :up, all: true)
-           Warn.Config.hydrate_from_repo()
-           Warn.Auth.hydrate_from_repo()
-           Warn.Credentials.hydrate_from_repo()
-           Warn.Budget.hydrate_from_repo()
-           Warn.SpendLogger.hydrate_from_repo()
-         end}
+        %{id: :repo_bootstrap, start: {__MODULE__, :initialize_repo, []}, restart: :temporary}
       ]
     else
       []
     end
+  end
+
+  def initialize_repo do
+    Ecto.Migrator.run(Warn.Repo, :up, all: true)
+    Warn.Auth.hydrate_from_repo()
+    Warn.Credentials.hydrate_from_repo()
+    Warn.Budget.hydrate_from_repo()
+    Warn.SpendLogger.hydrate_from_repo()
+    :ignore
   end
 
   @impl true

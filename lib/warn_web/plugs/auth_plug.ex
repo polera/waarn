@@ -68,17 +68,37 @@ defmodule WarnWeb.Plugs.AuthPlug do
 
   defp extract_token(conn) do
     case get_req_header(conn, "authorization") do
-      ["Bearer " <> token | _] ->
-        String.trim(token)
-
-      ["bearer " <> token | _] ->
-        String.trim(token)
+      [header | _] ->
+        extract_bearer_token(header) || extract_api_key_header(conn)
 
       _ ->
-        case get_req_header(conn, "x-api-key") do
-          [token | _] -> String.trim(token)
-          _ -> nil
+        extract_api_key_header(conn)
+    end
+  end
+
+  defp extract_bearer_token(header) when is_binary(header) do
+    case String.split(String.trim(header), ~r/\s+/, parts: 2) do
+      [scheme, token] ->
+        if String.downcase(scheme) == "bearer" do
+          trimmed = String.trim(token)
+          if trimmed == "", do: nil, else: trimmed
+        else
+          nil
         end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp extract_api_key_header(conn) do
+    case get_req_header(conn, "x-api-key") do
+      [token | _] ->
+        trimmed = String.trim(token)
+        if trimmed == "", do: nil, else: trimmed
+
+      _ ->
+        nil
     end
   end
 

@@ -68,15 +68,21 @@ defmodule WarnWeb.SettingsLive do
         val -> val
       end
 
-    Config.put_classifier_settings(
+    settings = %{
       current
-      |> Map.put(:enabled, params["enabled"] == "true")
-      |> Map.put(:model, String.trim(params["model"] || current.model))
-      |> Map.put(:credential_name, cred_name)
-      |> Map.put(:timeout_ms, timeout)
-    )
+      | enabled: params["enabled"] == "true",
+        model: String.trim(params["model"] || current.model),
+        credential_name: cred_name,
+        timeout_ms: timeout
+    }
 
-    {:noreply, socket |> assign(notice: "Jev classifier settings updated") |> reload()}
+    case Config.put_classifier_settings(settings) do
+      :ok ->
+        {:noreply, socket |> assign(notice: "Jev classifier settings updated") |> reload()}
+
+      {:error, :persistence_failed} ->
+        {:noreply, assign(socket, notice: "Could not save Jev classifier settings")}
+    end
   end
 
   @impl true
@@ -106,6 +112,9 @@ defmodule WarnWeb.SettingsLive do
 
       {:error, :missing_default_model} ->
         {:noreply, assign(socket, notice: "Default fallback model is required")}
+
+      {:error, :persistence_failed} ->
+        {:noreply, assign(socket, notice: "Could not save classifier route #{alias_name}")}
     end
   end
 
@@ -129,17 +138,22 @@ defmodule WarnWeb.SettingsLive do
 
   @impl true
   def handle_event("delete_route", %{"name" => name}, socket) do
-    _ = Config.delete_classifier_route(name)
+    case Config.delete_classifier_route(name) do
+      :ok ->
+        editing = socket.assigns.editing_route
+        editing = if editing && editing.alias_name == name, do: nil, else: editing
 
-    editing =
-      if socket.assigns.editing_route && socket.assigns.editing_route.alias_name == name,
-        do: nil,
-        else: socket.assigns.editing_route
+        {:noreply,
+         socket
+         |> assign(editing_route: editing, notice: "Classifier route #{name} deleted")
+         |> reload()}
 
-    {:noreply,
-     socket
-     |> assign(editing_route: editing, notice: "Classifier route #{name} deleted")
-     |> reload()}
+      {:error, :not_found} ->
+        {:noreply, socket |> assign(notice: "Route #{name} not found") |> reload()}
+
+      {:error, :persistence_failed} ->
+        {:noreply, assign(socket, notice: "Could not delete classifier route #{name}")}
+    end
   end
 
   @impl true

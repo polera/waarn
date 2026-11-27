@@ -24,6 +24,33 @@ defmodule Warn.ClusterTest do
     :ok
   end
 
+  test "remote classifier edits preserve local YAML-only settings" do
+    original = Config.classifier_settings()
+
+    Config.apply_remote_classifier_settings(%{
+      original
+      | api_key: "local-key",
+        api_base: "https://local.example"
+    })
+
+    on_exit(fn -> Config.apply_remote_classifier_settings(original) end)
+
+    send(
+      Warn.Cluster,
+      {:cluster_event, :remote@node,
+       {:classifier_settings, %{enabled: true, model: "remote-model", routes: %{}}}}
+    )
+
+    _ = :sys.get_state(Warn.Cluster)
+
+    assert %{
+             enabled: true,
+             model: "remote-model",
+             api_key: "local-key",
+             api_base: "https://local.example"
+           } = Config.classifier_settings()
+  end
+
   test "applies remote deployment cooldown and clear events" do
     send(Warn.Cluster, {:cluster_event, :remote@node, {:deployment_failure, "dep-x", 1, 60_000}})
     _ = :sys.get_state(Warn.Cluster)

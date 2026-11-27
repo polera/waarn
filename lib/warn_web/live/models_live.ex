@@ -82,15 +82,19 @@ defmodule WarnWeb.ModelsLive do
   def handle_event("save_router_settings", params, socket) do
     fallbacks = parse_fallbacks_text(params["fallbacks"] || "")
 
-    Config.put_router_settings(%{
-      routing_strategy: params["routing_strategy"],
-      num_retries: params["num_retries"],
-      failure_threshold: params["failure_threshold"],
-      cooldown_time_ms: params["cooldown_time_ms"],
-      fallbacks: fallbacks
-    })
+    case Config.put_router_settings(%{
+           routing_strategy: params["routing_strategy"],
+           num_retries: params["num_retries"],
+           failure_threshold: params["failure_threshold"],
+           cooldown_time_ms: params["cooldown_time_ms"],
+           fallbacks: fallbacks
+         }) do
+      :ok ->
+        {:noreply, socket |> assign(notice: "Router settings updated") |> reload()}
 
-    {:noreply, socket |> assign(notice: "Router settings updated") |> reload()}
+      {:error, :persistence_failed} ->
+        {:noreply, assign(socket, notice: "Could not save router settings")}
+    end
   end
 
   @impl true

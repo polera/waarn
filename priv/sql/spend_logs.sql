@@ -81,3 +81,56 @@ SELECT
 FROM spend_logs
 ORDER BY inserted_at DESC
 LIMIT :limit;
+
+-- name: query_spend_logs
+SELECT
+  id,
+  request_id,
+  api_key_id,
+  team_id,
+  user_id,
+  model_name,
+  provider,
+  prompt_tokens,
+  completion_tokens,
+  total_tokens,
+  spend_usd,
+  latency_ms,
+  status,
+  inserted_at
+FROM spend_logs
+WHERE (CAST(:unassigned_only AS boolean) = false OR user_id IS NULL)
+  AND (CAST(:user_id AS uuid) IS NULL OR user_id = CAST(:user_id AS uuid))
+  AND (CAST(:model_query AS text) IS NULL OR STRPOS(LOWER(model_name), LOWER(CAST(:model_query AS text))) > 0)
+  AND (CAST(:from_ts AS timestamptz) IS NULL OR inserted_at >= (CAST(:from_ts AS timestamptz) AT TIME ZONE 'UTC'))
+  AND (CAST(:to_ts AS timestamptz) IS NULL OR inserted_at <= (CAST(:to_ts AS timestamptz) AT TIME ZONE 'UTC'))
+ORDER BY inserted_at DESC, id DESC
+LIMIT :limit
+OFFSET :offset;
+
+-- name: summarize_spend_logs
+SELECT
+  COUNT(*)::bigint AS total_requests,
+  COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
+  COALESCE(SUM(spend_usd), 0) AS total_spend_usd
+FROM spend_logs
+WHERE (CAST(:unassigned_only AS boolean) = false OR user_id IS NULL)
+  AND (CAST(:user_id AS uuid) IS NULL OR user_id = CAST(:user_id AS uuid))
+  AND (CAST(:model_query AS text) IS NULL OR STRPOS(LOWER(model_name), LOWER(CAST(:model_query AS text))) > 0)
+  AND (CAST(:from_ts AS timestamptz) IS NULL OR inserted_at >= (CAST(:from_ts AS timestamptz) AT TIME ZONE 'UTC'))
+  AND (CAST(:to_ts AS timestamptz) IS NULL OR inserted_at <= (CAST(:to_ts AS timestamptz) AT TIME ZONE 'UTC'));
+
+-- name: summarize_spend_by_model
+SELECT
+  model_name,
+  COUNT(*)::bigint AS requests,
+  COALESCE(SUM(total_tokens), 0)::bigint AS tokens,
+  COALESCE(SUM(spend_usd), 0) AS spend_usd
+FROM spend_logs
+WHERE (CAST(:unassigned_only AS boolean) = false OR user_id IS NULL)
+  AND (CAST(:user_id AS uuid) IS NULL OR user_id = CAST(:user_id AS uuid))
+  AND (CAST(:model_query AS text) IS NULL OR STRPOS(LOWER(model_name), LOWER(CAST(:model_query AS text))) > 0)
+  AND (CAST(:from_ts AS timestamptz) IS NULL OR inserted_at >= (CAST(:from_ts AS timestamptz) AT TIME ZONE 'UTC'))
+  AND (CAST(:to_ts AS timestamptz) IS NULL OR inserted_at <= (CAST(:to_ts AS timestamptz) AT TIME ZONE 'UTC'))
+GROUP BY model_name
+ORDER BY spend_usd DESC, requests DESC, model_name ASC;

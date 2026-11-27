@@ -50,6 +50,37 @@ defmodule Warn.SpendLogger do
     )
   end
 
+  def query(opts \\ []) do
+    filters = normalize_query_opts(opts)
+
+    if filters.user_filter == :none do
+      empty_query_result(filters.per_page)
+    else
+      if Process.whereis(Warn.Repo) != nil do
+        flush_now()
+
+        case query_repo(filters) do
+          {:ok, result} ->
+            result
+
+          {:error, reason} ->
+            Logger.error("spend_logs query failed: #{inspect(reason)}")
+            query_ets(filters)
+        end
+      else
+        query_ets(filters)
+      end
+    end
+  end
+
+  def flush_now do
+    if Process.whereis(__MODULE__) != nil do
+      GenServer.call(__MODULE__, :flush_now)
+    else
+      :ok
+    end
+  end
+
   def reset do
     GenServer.call(__MODULE__, :reset)
   end
@@ -82,6 +113,9 @@ defmodule Warn.SpendLogger do
       {k, <<_::128>> = bin} when k in [:id, :api_key_id, :team_id, :user_id] ->
         {k, Ecto.UUID.load!(bin)}
 
+      {k, %NaiveDateTime{} = ndt} ->
+        {k, DateTime.from_naive!(ndt, "Etc/UTC")}
+
       {k, v} ->
         {k, v}
     end)
@@ -100,6 +134,17 @@ defmodule Warn.SpendLogger do
   end
 
   @impl true
+  def handle_call(:flush_now, _from, %{pending: []} = state) do
+    {:reply, :ok, state}
+  end
+
+  @impl true
+  def handle_call(:flush_now, _from, %{pending: pending} = state) do
+    flush_entries(pending)
+    {:reply, :ok, %{state | pending: []}}
+  end
+
+  @impl true
   def handle_info(:flush, %{pending: []} = state) do
     schedule_flush()
     {:noreply, state}
@@ -107,6 +152,12 @@ defmodule Warn.SpendLogger do
 
   @impl true
   def handle_info(:flush, %{pending: pending} = state) do
+    flush_entries(pending)
+    schedule_flush()
+    {:noreply, %{state | pending: []}}
+  end
+
+  defp flush_entries(pending) do
     if Process.whereis(Warn.Repo) != nil do
       pending
       |> Enum.reverse()
@@ -119,10 +170,254 @@ defmodule Warn.SpendLogger do
         end
       end)
     end
-
-    schedule_flush()
-    {:noreply, %{state | pending: []}}
   end
+
+  defp normalize_query_opts(opts) do
+    map = Map.new(opts)
+    page = max(parse_pos_int(Map.get(map, :page), 1), 1)
+    per_page = map |> Map.get(:per_page) |> parse_pos_int(25) |> max(1) |> min(100)
+
+    model =
+      case Map.get(map, :model) do
+        val when is_binary(val) ->
+          trimmed = String.trim(val)
+          if trimmed == "", do: nil, else: trimmed
+
+        _ ->
+          nil
+      end
+
+    %{
+      user_filter: parse_user_filter(Map.get(map, :user_id)),
+      model: model,
+      from: normalize_datetime(Map.get(map, :from)),
+      to: normalize_datetime(Map.get(map, :to)),
+      page: page,
+      per_page: per_page,
+      include_by_model: Map.get(map, :include_by_model, false) == true
+    }
+  end
+
+  defp parse_user_filter(nil), do: :all
+  defp parse_user_filter(""), do: :all
+  defp parse_user_filter(:all), do: :all
+  defp parse_user_filter(:unassigned), do: :unassigned
+  defp parse_user_filter("unassigned"), do: :unassigned
+
+  defp parse_user_filter(val) when is_binary(val) do
+    trimmed = String.trim(val)
+
+    cond do
+      trimmed == "" ->
+        :all
+
+      trimmed == "unassigned" ->
+        :unassigned
+
+      true ->
+        case Ecto.UUID.dump(trimmed) do
+          {:ok, bin} -> {:user, trimmed, bin}
+          :error -> :none
+        end
+    end
+  end
+
+  defp parse_user_filter(_), do: :none
+
+  defp normalize_datetime(%DateTime{} = dt), do: dt
+  defp normalize_datetime(_), do: nil
+
+  defp parse_pos_int(val, _default) when is_integer(val) and val > 0, do: val
+
+  defp parse_pos_int(val, default) when is_binary(val) do
+    case Integer.parse(String.trim(val)) do
+      {n, ""} when n > 0 -> n
+      _ -> default
+    end
+  end
+
+  defp parse_pos_int(_, default), do: default
+
+  defp empty_query_result(per_page) do
+    %{
+      entries: [],
+      total_count: 0,
+      page: 1,
+      per_page: per_page,
+      total_pages: 1,
+      summary: %{total_requests: 0, total_tokens: 0, total_spend_usd: 0.0},
+      by_model: []
+    }
+  end
+
+  defp query_repo(filters) do
+    {unassigned_only, user_id_bin} =
+      case filters.user_filter do
+        :unassigned -> {true, nil}
+        {:user, _str, bin} -> {false, bin}
+        :all -> {false, nil}
+      end
+
+    base_params = %{
+      unassigned_only: unassigned_only,
+      user_id: user_id_bin,
+      model_query: filters.model,
+      from_ts: filters.from,
+      to_ts: filters.to
+    }
+
+    with {:ok, summary_rows} <- SpendLogs.summarize_spend_logs(base_params),
+         summary_row = List.first(summary_rows) || %{},
+         total_count = to_int(Map.get(summary_row, :total_requests, 0)),
+         total_pages = calc_total_pages(total_count, filters.per_page),
+         page = min(filters.page, total_pages),
+         offset = (page - 1) * filters.per_page,
+         {:ok, log_rows} <-
+           SpendLogs.query_spend_logs(
+             Map.merge(base_params, %{limit: filters.per_page, offset: offset})
+           ),
+         {:ok, by_model} <- fetch_repo_by_model(filters.include_by_model, base_params) do
+      {:ok,
+       %{
+         entries: Enum.map(log_rows, &normalize_db_row/1),
+         total_count: total_count,
+         page: page,
+         per_page: filters.per_page,
+         total_pages: total_pages,
+         summary: %{
+           total_requests: total_count,
+           total_tokens: to_int(Map.get(summary_row, :total_tokens, 0)),
+           total_spend_usd: Float.round(to_float(Map.get(summary_row, :total_spend_usd, 0.0)), 8)
+         },
+         by_model: by_model
+       }}
+    end
+  end
+
+  defp fetch_repo_by_model(false, _params), do: {:ok, []}
+
+  defp fetch_repo_by_model(true, params) do
+    case SpendLogs.summarize_spend_by_model(params) do
+      {:ok, rows} ->
+        mapped =
+          Enum.map(rows, fn row ->
+            %{
+              model: Map.get(row, :model_name),
+              requests: to_int(Map.get(row, :requests, 0)),
+              tokens: to_int(Map.get(row, :tokens, 0)),
+              spend: Float.round(to_float(Map.get(row, :spend_usd, 0.0)), 8)
+            }
+          end)
+
+        {:ok, mapped}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp query_ets(filters) do
+    model_down = if filters.model, do: String.downcase(filters.model)
+
+    matching =
+      :ets.tab2list(@table)
+      |> Enum.map(fn {_key, entry} -> entry end)
+      |> Enum.filter(&matches_filters?(&1, filters, model_down))
+      |> Enum.sort_by(
+        fn entry -> {DateTime.to_unix(entry.inserted_at, :microsecond), entry.id} end,
+        :desc
+      )
+
+    total_count = length(matching)
+    total_pages = calc_total_pages(total_count, filters.per_page)
+    page = min(filters.page, total_pages)
+    offset = (page - 1) * filters.per_page
+    entries = matching |> Enum.drop(offset) |> Enum.take(filters.per_page)
+
+    summary =
+      Enum.reduce(
+        matching,
+        %{total_requests: 0, total_tokens: 0, total_spend_usd: 0.0},
+        fn entry, acc ->
+          %{
+            total_requests: acc.total_requests + 1,
+            total_tokens: acc.total_tokens + entry.total_tokens,
+            total_spend_usd: Float.round(acc.total_spend_usd + entry.spend_usd, 8)
+          }
+        end
+      )
+
+    by_model =
+      if filters.include_by_model do
+        matching
+        |> Enum.group_by(& &1.model_name)
+        |> Enum.map(fn {model, list} ->
+          %{
+            model: model,
+            requests: length(list),
+            tokens: Enum.reduce(list, 0, &(&1.total_tokens + &2)),
+            spend: Float.round(Enum.reduce(list, 0.0, &(&1.spend_usd + &2)), 8)
+          }
+        end)
+        |> Enum.sort_by(fn row -> {-row.spend, -row.requests, row.model} end)
+      else
+        []
+      end
+
+    %{
+      entries: entries,
+      total_count: total_count,
+      page: page,
+      per_page: filters.per_page,
+      total_pages: total_pages,
+      summary: summary,
+      by_model: by_model
+    }
+  end
+
+  defp matches_filters?(entry, filters, model_down) do
+    matches_user?(entry, filters.user_filter) and
+      matches_model?(entry, model_down) and
+      matches_from?(entry, filters.from) and
+      matches_to?(entry, filters.to)
+  end
+
+  defp matches_user?(_entry, :all), do: true
+  defp matches_user?(entry, :unassigned), do: is_nil(entry[:user_id])
+  defp matches_user?(entry, {:user, uuid, _bin}), do: entry[:user_id] == uuid
+
+  defp matches_model?(_entry, nil), do: true
+
+  defp matches_model?(entry, model_down) do
+    entry
+    |> Map.get(:model_name, "")
+    |> to_string()
+    |> String.downcase()
+    |> String.contains?(model_down)
+  end
+
+  defp matches_from?(_entry, nil), do: true
+
+  defp matches_from?(entry, from_dt) do
+    DateTime.compare(entry.inserted_at, from_dt) != :lt
+  end
+
+  defp matches_to?(_entry, nil), do: true
+
+  defp matches_to?(entry, to_dt) do
+    DateTime.compare(entry.inserted_at, to_dt) != :gt
+  end
+
+  defp calc_total_pages(0, _per_page), do: 1
+  defp calc_total_pages(total, per_page), do: div(total + per_page - 1, per_page)
+
+  defp to_int(%Decimal{} = d), do: Decimal.to_integer(d)
+  defp to_int(n) when is_integer(n), do: n
+  defp to_int(_), do: 0
+
+  defp to_float(%Decimal{} = d), do: Decimal.to_float(d)
+  defp to_float(n) when is_number(n), do: n * 1.0
+  defp to_float(_), do: 0.0
 
   defp trim_recent do
     size = :ets.info(@table, :size)

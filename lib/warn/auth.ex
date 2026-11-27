@@ -290,6 +290,9 @@ defmodule Warn.Auth do
       {k, <<_::128>> = bin} when k in [:id, :organization_id, :team_id, :user_id] ->
         {k, Ecto.UUID.load!(bin)}
 
+      {k, %NaiveDateTime{} = ndt} ->
+        {k, DateTime.from_naive!(ndt, "Etc/UTC")}
+
       {k, v} ->
         {k, v}
     end)
@@ -645,6 +648,7 @@ defmodule Warn.Auth do
             {:ok, [row | _]} ->
               record = row |> normalize_db_row() |> Map.put(:type, :virtual_key)
               :ets.insert(@table, {{:key, hash}, record})
+              :ets.insert(@table, {{:key_id, record.id}, hash})
               {:ok, record}
 
             _ ->

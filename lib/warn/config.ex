@@ -3,7 +3,8 @@ defmodule Warn.Config do
 
   require Logger
 
-  alias Warn.{Audit, Security}
+  alias Warn.{Audit, Repo, Security}
+  alias Warn.Queries.RoutingSettings
 
   @models_key {__MODULE__, :models}
   @yaml_ids_key {__MODULE__, :yaml_deployment_ids}
@@ -25,10 +26,13 @@ defmodule Warn.Config do
     ttl_seconds: 300
   }
 
+  @classifier_override_fields [:enabled, :model, :credential_name, :timeout_ms, :routes]
+
   @default_classifier_settings %{
     enabled: false,
     provider: :jev,
     model: "jev-latest",
+    credential_name: nil,
     api_base: "https://api.typesafe.ai",
     api_key: nil,
     timeout_ms: 750,
@@ -67,14 +71,10 @@ defmodule Warn.Config do
     :persistent_term.put(@guardrails_key, guardrails)
     :persistent_term.put(@classifier_key, classifier_settings)
 
-    {:ok,
-     %{
-       models: models,
-       router_settings: router_settings,
-       cache_settings: cache_settings,
-       guardrails: guardrails,
-       classifier_settings: classifier_settings
-     }}
+    case hydrate_from_repo() do
+      :ok -> {:ok, %{}}
+      {:error, reason} -> {:stop, reason}
+    end
   end
 
   def put_models(model_list) when is_list(model_list) do
@@ -222,17 +222,53 @@ defmodule Warn.Config do
   end
 
   def hydrate_from_repo do
-    if Process.whereis(Warn.Repo) != nil do
-      case Warn.Queries.Deployments.list_all_deployments([]) do
-        {:ok, rows} ->
-          merge_repo_deployments(rows)
+    if Process.whereis(Repo) do
+      with :ok <- hydrate_routing_settings() do
+        case Warn.Queries.Deployments.list_all_deployments([]) do
+          {:ok, rows} -> merge_repo_deployments(rows)
+          {:error, reason} -> Logger.error("deployments hydration failed: #{inspect(reason)}")
+        end
 
-        {:error, reason} ->
-          Logger.error("deployments hydration failed: #{inspect(reason)}")
+        :ok
       end
+    else
+      if Application.get_env(:warn, :start_repo, false),
+        do: {:error, :persistence_failed},
+        else: :ok
     end
+  end
 
-    :ok
+  defp hydrate_routing_settings do
+    case RoutingSettings.list_routing_settings([]) do
+      {:ok, rows} ->
+        Enum.each(rows, fn
+          %{name: "router", settings: settings} ->
+            apply_remote_router_settings(normalize_router_settings(settings))
+
+          %{name: "classifier", settings: settings} ->
+            current = classifier_settings()
+
+            overrides =
+              for field <- @classifier_override_fields,
+                  {:ok, value} <- [Map.fetch(settings, Atom.to_string(field))],
+                  into: %{},
+                  do: {field, value}
+
+            overrides =
+              Map.update(overrides, :routes, current.routes, fn routes ->
+                normalize_classifier_routes(routes, &Function.identity/1)
+              end)
+
+            apply_remote_classifier_settings(Map.merge(current, overrides))
+
+          _ ->
+            :ok
+        end)
+
+      {:error, _reason} ->
+        Logger.error("Could not load routing settings from Postgres")
+        {:error, :persistence_failed}
+    end
   end
 
   def merge_repo_deployments(rows) when is_list(rows) do
@@ -299,15 +335,17 @@ defmodule Warn.Config do
           parse_fallbacks(Map.get(settings, :fallbacks, Map.get(settings, "fallbacks", %{})))
       })
 
-    apply_remote_router_settings(merged)
-    Warn.Cluster.broadcast({:router_settings, merged})
+    with :ok <- persist_routing_settings("router", merged) do
+      apply_remote_router_settings(merged)
+      Warn.Cluster.broadcast({:router_settings, merged})
 
-    Audit.log("router.settings_update", %{
-      strategy: merged.routing_strategy,
-      retries: merged.num_retries
-    })
+      Audit.log("router.settings_update", %{
+        strategy: merged.routing_strategy,
+        retries: merged.num_retries
+      })
 
-    :ok
+      :ok
+    end
   end
 
   def apply_remote_router_settings(settings) when is_map(settings) do
@@ -352,9 +390,39 @@ defmodule Warn.Config do
   end
 
   def put_classifier_settings(settings) when is_map(settings) do
-    apply_remote_classifier_settings(settings)
-    Warn.Cluster.broadcast({:classifier_settings, settings})
-    :ok
+    merged = Map.merge(@default_classifier_settings, settings)
+    overrides = Map.take(merged, @classifier_override_fields)
+
+    with :ok <- persist_routing_settings("classifier", overrides) do
+      apply_remote_classifier_settings(merged)
+      Warn.Cluster.broadcast({:classifier_settings, overrides})
+      :ok
+    end
+  end
+
+  defp persist_routing_settings(name, settings) do
+    cond do
+      Process.whereis(Repo) ->
+        case RoutingSettings.upsert_routing_settings(name: name, settings: settings) do
+          {:ok, _} -> :ok
+          {:error, _} -> routing_settings_save_failed(name)
+        end
+
+      Application.get_env(:warn, :start_repo, false) ->
+        routing_settings_save_failed(name)
+
+      true ->
+        :ok
+    end
+  rescue
+    _ -> routing_settings_save_failed(name)
+  catch
+    :exit, _ -> routing_settings_save_failed(name)
+  end
+
+  defp routing_settings_save_failed(name) do
+    Logger.error("Could not save #{name} settings to Postgres")
+    {:error, :persistence_failed}
   end
 
   def apply_remote_classifier_settings(settings) when is_map(settings) do
@@ -414,9 +482,11 @@ defmodule Warn.Config do
         }
 
         updated = %{current | routes: Map.put(current.routes || %{}, name, route)}
-        put_classifier_settings(updated)
-        Audit.log("classifier.route_upsert", %{alias: name, default_model: default_model})
-        {:ok, route}
+
+        with :ok <- put_classifier_settings(updated) do
+          Audit.log("classifier.route_upsert", %{alias: name, default_model: default_model})
+          {:ok, route}
+        end
       end
     end
   end
@@ -427,9 +497,11 @@ defmodule Warn.Config do
 
     if Map.has_key?(routes, alias_name) do
       updated = %{current | routes: Map.delete(routes, alias_name)}
-      put_classifier_settings(updated)
-      Audit.log("classifier.route_delete", %{alias: alias_name})
-      :ok
+
+      with :ok <- put_classifier_settings(updated) do
+        Audit.log("classifier.route_delete", %{alias: alias_name})
+        :ok
+      end
     else
       {:error, :not_found}
     end
@@ -503,13 +575,6 @@ defmodule Warn.Config do
   defp normalize_classifier_settings(nil), do: @default_classifier_settings
 
   defp normalize_classifier_settings(raw) when is_map(raw) do
-    routes =
-      raw
-      |> Map.get("routes", %{})
-      |> Map.new(fn {alias_name, route_raw} ->
-        {to_string(alias_name), normalize_classifier_route(route_raw)}
-      end)
-
     %{
       enabled: raw["enabled"] == true,
       provider: :jev,
@@ -524,28 +589,34 @@ defmodule Warn.Config do
         parse_int(raw["failure_threshold"], @default_classifier_settings.failure_threshold),
       cooldown_time_ms:
         parse_int(raw["cooldown_time_ms"], @default_classifier_settings.cooldown_time_ms),
-      routes: routes
+      routes: normalize_classifier_routes(Map.get(raw, "routes", %{}), &interpolate/1)
     }
   end
 
-  defp normalize_classifier_route(raw) when is_map(raw) do
+  defp normalize_classifier_routes(routes, resolve_value) do
+    Map.new(routes, fn {alias_name, raw} ->
+      {to_string(alias_name), normalize_classifier_route(raw, resolve_value)}
+    end)
+  end
+
+  defp normalize_classifier_route(raw, resolve_value) when is_map(raw) do
     guardrail_nouls =
       raw
       |> Map.get("guardrail_nouls", %{})
       |> Map.new(fn {name, spec} ->
         {to_string(name),
          %{
-           instructions: interpolate(spec["instructions"]),
+           instructions: resolve_value.(spec["instructions"]),
            block_threshold: parse_float(spec["block_threshold"], 0.85)
          }}
       end)
 
     %{
-      default_model: interpolate(raw["default_model"]),
+      default_model: resolve_value.(raw["default_model"]),
       min_confidence: parse_float(raw["min_confidence"], 0.6),
-      instructions: interpolate(raw["instructions"]),
-      criteria: interpolate_map(raw["criteria"] || %{}),
-      label_map: interpolate_map(raw["label_map"] || %{}),
+      instructions: resolve_value.(raw["instructions"]),
+      criteria: interpolate_map(raw["criteria"] || %{}, resolve_value),
+      label_map: interpolate_map(raw["label_map"] || %{}, resolve_value),
       guardrail_nouls: guardrail_nouls
     }
   end
@@ -726,8 +797,8 @@ defmodule Warn.Config do
 
   defp interpolate(value), do: value
 
-  defp interpolate_map(map) when is_map(map) do
-    Map.new(map, fn {k, v} -> {to_string(k), interpolate(v)} end)
+  defp interpolate_map(map, resolve_value \\ &interpolate/1) when is_map(map) do
+    Map.new(map, fn {k, v} -> {to_string(k), resolve_value.(v)} end)
   end
 
   defp blank_to_nil(nil), do: nil
