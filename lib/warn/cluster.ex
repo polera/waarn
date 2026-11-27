@@ -97,6 +97,10 @@ defmodule Warn.Cluster do
     Config.apply_remote_models(models)
   end
 
+  defp apply_event({:router_settings, settings}) do
+    Config.apply_remote_router_settings(settings)
+  end
+
   defp apply_event({:spend_add, scope_key, amount}) do
     Budget.apply_remote_spend(scope_key, amount)
   end

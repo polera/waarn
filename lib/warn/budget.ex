@@ -62,7 +62,14 @@ defmodule Warn.Budget do
     latency_ms = opts[:latency_ms] || 0
     status = to_string(opts[:status] || "ok")
 
-    spend_usd = Pricing.calculate_usd(provider_model, prompt_tokens, completion_tokens)
+    spend_usd =
+      case opts[:cost_usd] do
+        cost when is_number(cost) and cost >= 0 ->
+          Float.round(cost * 1.0, 8)
+
+        _ ->
+          Pricing.calculate_usd(provider_model, prompt_tokens, completion_tokens)
+      end
 
     if is_map(principal) and principal[:type] == :virtual_key do
       add_spend({:key, principal.id}, spend_usd)

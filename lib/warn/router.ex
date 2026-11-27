@@ -1,7 +1,7 @@
 defmodule Warn.Router do
   alias Warn.{Auth, Cache, Classifier, Config, Guardrail, Security}
   alias Warn.Guardrail.PIIRedaction
-  alias Warn.Provider.{Anthropic, Bedrock, OpenAI, Vertex}
+  alias Warn.Provider.{Anthropic, Bedrock, OpenAI, OpenRouter, Vertex}
   alias Warn.Router.{Balancer, DeploymentTracker}
 
   def chat_completion(params, opts \\ []) do
@@ -283,6 +283,7 @@ defmodule Warn.Router do
       prompt_tokens: Map.get(usage, "prompt_tokens", 0),
       completion_tokens: Map.get(usage, "completion_tokens", 0),
       total_tokens: Map.get(usage, "total_tokens", 0),
+      cost_usd: Map.get(usage, "cost"),
       latency_ms: latency_ms,
       status: status
     )
@@ -295,6 +296,7 @@ defmodule Warn.Router do
   defp retryable_error?(_), do: false
 
   defp provider_module(:openai), do: {:ok, OpenAI}
+  defp provider_module(:openrouter), do: {:ok, OpenRouter}
   defp provider_module(:vertex), do: {:ok, Vertex}
   defp provider_module(:anthropic), do: {:ok, Anthropic}
   defp provider_module(:bedrock), do: {:ok, Bedrock}

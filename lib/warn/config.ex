@@ -6,6 +6,7 @@ defmodule Warn.Config do
   alias Warn.{Audit, Security}
 
   @models_key {__MODULE__, :models}
+  @yaml_ids_key {__MODULE__, :yaml_deployment_ids}
   @router_key {__MODULE__, :router_settings}
   @cache_key {__MODULE__, :cache_settings}
   @guardrails_key {__MODULE__, :guardrails}
@@ -53,7 +54,14 @@ defmodule Warn.Config do
           load_file(path)
       end
 
+    yaml_ids =
+      models
+      |> Map.values()
+      |> List.flatten()
+      |> MapSet.new(& &1.id)
+
     :persistent_term.put(@models_key, models)
+    :persistent_term.put(@yaml_ids_key, yaml_ids)
     :persistent_term.put(@router_key, router_settings)
     :persistent_term.put(@cache_key, cache_settings)
     :persistent_term.put(@guardrails_key, guardrails)
@@ -191,20 +199,118 @@ defmodule Warn.Config do
   def delete_deployment(id) when is_binary(id) do
     deployments = list_all_deployments()
 
-    if Enum.any?(deployments, &(&1.id == id)) do
-      with :ok <- persist_deployment_delete(id) do
-        models = deployments |> Enum.reject(&(&1.id == id)) |> group_models()
-        :persistent_term.put(@models_key, models)
-        Warn.Cluster.broadcast({:models, models})
-        Audit.log("deployment.delete", %{deployment_id: id})
-        :ok
-      end
-    else
-      {:error, :not_found}
+    case Enum.find(deployments, &(&1.id == id)) do
+      nil ->
+        {:error, :not_found}
+
+      dep ->
+        persist_result =
+          if yaml_deployment?(id) do
+            persist_deployment_upsert(dep, false)
+          else
+            persist_deployment_delete(id)
+          end
+
+        with :ok <- persist_result do
+          models = deployments |> Enum.reject(&(&1.id == id)) |> group_models()
+          :persistent_term.put(@models_key, models)
+          Warn.Cluster.broadcast({:models, models})
+          Audit.log("deployment.delete", %{deployment_id: id})
+          :ok
+        end
     end
   end
 
+  def hydrate_from_repo do
+    if Process.whereis(Warn.Repo) != nil do
+      case Warn.Queries.Deployments.list_all_deployments([]) do
+        {:ok, rows} ->
+          merge_repo_deployments(rows)
+
+        {:error, reason} ->
+          Logger.error("deployments hydration failed: #{inspect(reason)}")
+      end
+    end
+
+    :ok
+  end
+
+  def merge_repo_deployments(rows) when is_list(rows) do
+    base_by_id =
+      list_all_deployments()
+      |> Map.new(&{&1.id, &1})
+
+    merged =
+      Enum.reduce(rows, base_by_id, fn row, acc ->
+        case load_uuid(Map.get(row, :id)) do
+          {:ok, id} ->
+            if Map.get(row, :enabled, true) do
+              Map.put(acc, id, row_to_deployment(id, row))
+            else
+              Map.delete(acc, id)
+            end
+
+          :error ->
+            acc
+        end
+      end)
+      |> Map.values()
+      |> Enum.sort_by(&{&1.priority, -&1.weight, &1.model_name, &1.id})
+      |> group_models()
+
+    :persistent_term.put(@models_key, merged)
+    :ok
+  end
+
   def put_router_settings(settings) when is_map(settings) do
+    merged =
+      @default_router_settings
+      |> Map.merge(%{
+        routing_strategy:
+          parse_strategy(
+            settings[:routing_strategy] || settings["routing_strategy"] ||
+              @default_router_settings.routing_strategy
+          ),
+        num_retries:
+          max(
+            parse_int(
+              settings[:num_retries] || settings["num_retries"],
+              @default_router_settings.num_retries
+            ),
+            0
+          ),
+        cooldown_time_ms:
+          max(
+            parse_int(
+              settings[:cooldown_time_ms] || settings["cooldown_time_ms"],
+              @default_router_settings.cooldown_time_ms
+            ),
+            1_000
+          ),
+        failure_threshold:
+          max(
+            parse_int(
+              settings[:failure_threshold] || settings["failure_threshold"],
+              @default_router_settings.failure_threshold
+            ),
+            1
+          ),
+        fallbacks:
+          parse_fallbacks(Map.get(settings, :fallbacks, Map.get(settings, "fallbacks", %{})))
+      })
+
+    apply_remote_router_settings(merged)
+    Warn.Cluster.broadcast({:router_settings, merged})
+
+    Audit.log("router.settings_update", %{
+      strategy: merged.routing_strategy,
+      retries: merged.num_retries
+    })
+
+    :ok
+  end
+
+  def apply_remote_router_settings(settings) when is_map(settings) do
     merged = Map.merge(@default_router_settings, settings)
     :persistent_term.put(@router_key, merged)
     :ok
@@ -259,6 +365,74 @@ defmodule Warn.Config do
 
   def classifier_settings do
     :persistent_term.get(@classifier_key, @default_classifier_settings)
+  end
+
+  def upsert_classifier_route(alias_name, params) when is_binary(alias_name) and is_map(params) do
+    name = String.trim(alias_name)
+
+    if name == "" do
+      {:error, :invalid_route_name}
+    else
+      current = classifier_settings()
+      existing = Map.get(current.routes || %{}, name)
+
+      default_model =
+        String.trim(to_string(params["default_model"] || params[:default_model] || ""))
+
+      if default_model == "" do
+        {:error, :missing_default_model}
+      else
+        min_conf =
+          params["min_confidence"]
+          |> Kernel.||(params[:min_confidence])
+          |> parse_float((existing && existing.min_confidence) || 0.6)
+          |> max(0.0)
+          |> min(1.0)
+
+        route = %{
+          default_model: default_model,
+          min_confidence: min_conf,
+          instructions:
+            blank_to_nil(params["instructions"] || params[:instructions]) ||
+              (existing && existing.instructions) ||
+              "Select the best model tier for this request",
+          criteria:
+            if(Map.has_key?(params, "criteria") or Map.has_key?(params, :criteria),
+              do: normalize_kv_map(params["criteria"] || params[:criteria]),
+              else: (existing && existing.criteria) || %{}
+            ),
+          label_map:
+            if(Map.has_key?(params, "label_map") or Map.has_key?(params, :label_map),
+              do: normalize_kv_map(params["label_map"] || params[:label_map]),
+              else: (existing && existing.label_map) || %{}
+            ),
+          guardrail_nouls:
+            if(Map.has_key?(params, "guardrail_nouls") or Map.has_key?(params, :guardrail_nouls),
+              do: normalize_nouls(params["guardrail_nouls"] || params[:guardrail_nouls]),
+              else: (existing && existing.guardrail_nouls) || %{}
+            )
+        }
+
+        updated = %{current | routes: Map.put(current.routes || %{}, name, route)}
+        put_classifier_settings(updated)
+        Audit.log("classifier.route_upsert", %{alias: name, default_model: default_model})
+        {:ok, route}
+      end
+    end
+  end
+
+  def delete_classifier_route(alias_name) when is_binary(alias_name) do
+    current = classifier_settings()
+    routes = current.routes || %{}
+
+    if Map.has_key?(routes, alias_name) do
+      updated = %{current | routes: Map.delete(routes, alias_name)}
+      put_classifier_settings(updated)
+      Audit.log("classifier.route_delete", %{alias: alias_name})
+      :ok
+    else
+      {:error, :not_found}
+    end
   end
 
   def list_models do
@@ -438,8 +612,14 @@ defmodule Warn.Config do
     provider = parse_provider(interpolate(params["provider"] || raw["provider"]))
     model = interpolate(params["model"] || raw["model"])
 
+    id =
+      case interpolate(raw["id"] || params["id"]) do
+        val when is_binary(val) and val != "" -> val
+        _ -> deterministic_uuid("#{model_name}:#{provider}:#{model}:#{idx}")
+      end
+
     %{
-      id: interpolate(raw["id"] || params["id"]) || "#{model_name}:#{provider}:#{model}:#{idx}",
+      id: id,
       model_name: model_name,
       provider: provider,
       model: model,
@@ -510,12 +690,14 @@ defmodule Warn.Config do
   end
 
   defp parse_provider_strict("openai"), do: {:ok, :openai}
+  defp parse_provider_strict("openrouter"), do: {:ok, :openrouter}
   defp parse_provider_strict("vertex"), do: {:ok, :vertex}
   defp parse_provider_strict("vertex_ai"), do: {:ok, :vertex}
   defp parse_provider_strict("anthropic"), do: {:ok, :anthropic}
   defp parse_provider_strict("bedrock"), do: {:ok, :bedrock}
   defp parse_provider_strict("jev"), do: {:ok, :jev}
   defp parse_provider_strict(:openai), do: {:ok, :openai}
+  defp parse_provider_strict(:openrouter), do: {:ok, :openrouter}
   defp parse_provider_strict(:vertex), do: {:ok, :vertex}
   defp parse_provider_strict(:anthropic), do: {:ok, :anthropic}
   defp parse_provider_strict(:bedrock), do: {:ok, :bedrock}
@@ -570,7 +752,84 @@ defmodule Warn.Config do
     end
   end
 
-  defp persist_deployment_upsert(entry) do
+  defp normalize_kv_map(map) when is_map(map) do
+    Map.new(map, fn {k, v} -> {String.trim(to_string(k)), String.trim(to_string(v))} end)
+    |> Enum.reject(fn {k, v} -> k == "" or v == "" end)
+    |> Map.new()
+  end
+
+  defp normalize_kv_map(_), do: %{}
+
+  defp normalize_nouls(map) when is_map(map) do
+    Enum.reduce(map, %{}, fn {k, spec}, acc ->
+      name = String.trim(to_string(k))
+
+      if name != "" and is_map(spec) do
+        Map.put(acc, name, %{
+          instructions:
+            String.trim(to_string(spec[:instructions] || spec["instructions"] || name)),
+          block_threshold:
+            parse_float(spec[:block_threshold] || spec["block_threshold"], 0.85)
+            |> max(0.0)
+            |> min(1.0)
+        })
+      else
+        acc
+      end
+    end)
+  end
+
+  defp normalize_nouls(_), do: %{}
+
+  defp yaml_deployment?(id) do
+    @yaml_ids_key
+    |> :persistent_term.get(MapSet.new())
+    |> MapSet.member?(id)
+  end
+
+  defp deterministic_uuid(seed) do
+    <<a::48, _::4, b::12, _::2, c::62, _::binary>> =
+      :crypto.hash(:sha256, "warn:deployment:" <> seed)
+
+    {:ok, uuid} = Ecto.UUID.load(<<a::48, 5::4, b::12, 2::2, c::62>>)
+    uuid
+  end
+
+  defp load_uuid(<<_::128>> = bin), do: Ecto.UUID.load(bin)
+  defp load_uuid(str) when is_binary(str), do: Ecto.UUID.cast(str)
+  defp load_uuid(_), do: :error
+
+  defp row_to_deployment(id, row) do
+    cfg =
+      case Map.get(row, :config) do
+        map when is_map(map) -> map
+        _ -> %{}
+      end
+
+    %{
+      id: id,
+      model_name: Map.get(row, :model_name),
+      provider: parse_provider(Map.get(row, :provider)),
+      model: Map.get(row, :provider_model),
+      credential_name: blank_to_nil(cfg["credential_name"]),
+      api_base: blank_to_nil(cfg["api_base"]),
+      api_key: nil,
+      project_id: blank_to_nil(cfg["project_id"]),
+      location: blank_to_nil(cfg["location"]) || "us-central1",
+      credentials_file: nil,
+      access_token: nil,
+      region: blank_to_nil(cfg["region"]) || "us-east-1",
+      aws_access_key_id: nil,
+      aws_secret_access_key: nil,
+      aws_session_token: nil,
+      anthropic_version: blank_to_nil(cfg["anthropic_version"]) || "2023-06-01",
+      weight: Map.get(row, :weight) || 1,
+      priority: Map.get(row, :priority) || 0,
+      headers: %{}
+    }
+  end
+
+  defp persist_deployment_upsert(entry, enabled \\ true) do
     if Process.whereis(Warn.Repo) != nil do
       case Ecto.UUID.dump(entry.id) do
         {:ok, bin_id} ->
@@ -598,7 +857,7 @@ defmodule Warn.Config do
                    priority: entry.priority,
                    rpm_limit: nil,
                    tpm_limit: nil,
-                   enabled: true,
+                   enabled: enabled,
                    inserted_at: now,
                    updated_at: now
                  }) do

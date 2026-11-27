@@ -27,6 +27,12 @@ model_list:
       region: ${AWS_REGION}
       credential_name: bedrock-default
 
+  - model_name: openrouter-auto
+    params:
+      provider: openrouter
+      model: openrouter/auto
+      credential_name: openrouter-default
+
 router_settings:
   routing_strategy: round_robin
   num_retries: 1

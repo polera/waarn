@@ -1,0 +1,101 @@
+defmodule Warn.ConfigTest do
+  use ExUnit.Case, async: false
+
+  alias Warn.Config
+
+  setup do
+    Config.put_models([])
+
+    on_exit(fn ->
+      Config.put_models([])
+    end)
+
+    :ok
+  end
+
+  test "YAML deployments receive deterministic valid UUIDs" do
+    {models_a, _, _, _, _} = Config.load_file("warn.yaml")
+    {models_b, _, _, _, _} = Config.load_file("warn.yaml")
+
+    deps_a = models_a |> Map.values() |> List.flatten()
+    deps_b = models_b |> Map.values() |> List.flatten()
+
+    assert deps_a != []
+    assert Enum.map(deps_a, & &1.id) == Enum.map(deps_b, & &1.id)
+
+    Enum.each(deps_a, fn dep ->
+      assert {:ok, _} = Ecto.UUID.dump(dep.id)
+    end)
+  end
+
+  test "merge_repo_deployments adds DB deployments, overrides YAML edits, and suppresses disabled ones" do
+    yaml_edit_id = Ecto.UUID.generate()
+    yaml_delete_id = Ecto.UUID.generate()
+    db_only_id = Ecto.UUID.generate()
+
+    Config.put_models([
+      %{
+        id: yaml_edit_id,
+        model_name: "gpt-4o-mini",
+        provider: :openai,
+        model: "gpt-4o-mini",
+        weight: 1,
+        priority: 0
+      },
+      %{
+        id: yaml_delete_id,
+        model_name: "bedrock-claude",
+        provider: :bedrock,
+        model: "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        weight: 1,
+        priority: 0
+      }
+    ])
+
+    :ok =
+      Config.merge_repo_deployments([
+        %{
+          id: Ecto.UUID.dump!(yaml_edit_id),
+          model_name: "gpt-4o-mini",
+          provider: "openai",
+          provider_model: "gpt-4o-mini-2024-07-18",
+          config: %{"credential_name" => "openai-prod"},
+          weight: 5,
+          priority: 1,
+          enabled: true
+        },
+        %{
+          id: Ecto.UUID.dump!(yaml_delete_id),
+          model_name: "bedrock-claude",
+          provider: "bedrock",
+          provider_model: "anthropic.claude-3-5-sonnet-20241022-v2:0",
+          config: %{},
+          weight: 1,
+          priority: 0,
+          enabled: false
+        },
+        %{
+          id: Ecto.UUID.dump!(db_only_id),
+          model_name: "gemini4-neon",
+          provider: "openrouter",
+          provider_model: "google/gemini-4-neon",
+          config: %{"credential_name" => "openrouter-default"},
+          weight: 1,
+          priority: 0,
+          enabled: true
+        }
+      ])
+
+    assert {:ok, edited} = Config.fetch_model("gpt-4o-mini")
+    assert edited.model == "gpt-4o-mini-2024-07-18"
+    assert edited.credential_name == "openai-prod"
+    assert edited.weight == 5
+
+    assert {:error, :model_not_found} = Config.fetch_model("bedrock-claude")
+
+    assert {:ok, created} = Config.fetch_model("gemini4-neon")
+    assert created.provider == :openrouter
+    assert created.model == "google/gemini-4-neon"
+    assert created.credential_name == "openrouter-default"
+  end
+end

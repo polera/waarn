@@ -79,6 +79,21 @@ defmodule WarnWeb.ModelsLive do
   end
 
   @impl true
+  def handle_event("save_router_settings", params, socket) do
+    fallbacks = parse_fallbacks_text(params["fallbacks"] || "")
+
+    Config.put_router_settings(%{
+      routing_strategy: params["routing_strategy"],
+      num_retries: params["num_retries"],
+      failure_threshold: params["failure_threshold"],
+      cooldown_time_ms: params["cooldown_time_ms"],
+      fallbacks: fallbacks
+    })
+
+    {:noreply, socket |> assign(notice: "Router settings updated") |> reload()}
+  end
+
+  @impl true
   def handle_event("clear_cooldown", %{"id" => id}, socket) do
     DeploymentTracker.clear_cooldown(id)
     {:noreply, reload(socket)}
@@ -156,7 +171,7 @@ defmodule WarnWeb.ModelsLive do
             <div>
               <label>Provider</label>
               <select name="provider">
-                <%= for provider <- ["openai", "anthropic", "vertex", "bedrock"] do %>
+                <%= for provider <- ["openai", "anthropic", "vertex", "bedrock", "openrouter"] do %>
                   <option
                     value={provider}
                     selected={@editing_deployment && to_string(@editing_deployment.provider) == provider}
@@ -284,6 +299,55 @@ defmodule WarnWeb.ModelsLive do
       </section>
 
       <section class="card">
+        <h2>Routing Settings</h2>
+        <form phx-submit="save_router_settings">
+          <div class="form-grid">
+            <div>
+              <label>Strategy</label>
+              <select name="routing_strategy">
+                <%= for strategy <- ["round_robin", "weighted", "least_latency"] do %>
+                  <option
+                    value={strategy}
+                    selected={to_string(@router_settings.routing_strategy) == strategy}
+                  >
+                    <%= strategy %>
+                  </option>
+                <% end %>
+              </select>
+            </div>
+            <div>
+              <label>Retries</label>
+              <input name="num_retries" type="number" min="0" value={@router_settings.num_retries} />
+            </div>
+            <div>
+              <label>Failure Threshold</label>
+              <input
+                name="failure_threshold"
+                type="number"
+                min="1"
+                value={@router_settings.failure_threshold}
+              />
+            </div>
+            <div>
+              <label>Cooldown (ms)</label>
+              <input
+                name="cooldown_time_ms"
+                type="number"
+                min="1000"
+                step="1000"
+                value={@router_settings.cooldown_time_ms}
+              />
+            </div>
+          </div>
+          <label>Fallbacks (one per line: model: fallback1, fallback2)</label>
+          <textarea name="fallbacks" rows="3" placeholder="gpt-4o-mini: gemini-2.5-flash, claude-sonnet"><%= format_fallbacks_text(@router_settings.fallbacks) %></textarea>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">Save Routing Settings</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card">
         <h2>Test Playground</h2>
         <form phx-submit="run_playground">
           <label>Model</label>
@@ -344,4 +408,35 @@ defmodule WarnWeb.ModelsLive do
   defp format_playground_error({:guardrail_blocked, msg}), do: msg
   defp format_playground_error({:upstream_error, status, _}), do: "Upstream error (#{status})"
   defp format_playground_error(_), do: "Request failed; check server logs for details"
+
+  defp parse_fallbacks_text(text) do
+    text
+    |> to_string()
+    |> String.split("\n", trim: true)
+    |> Enum.reduce(%{}, fn line, acc ->
+      case String.split(line, ":", parts: 2) do
+        [source, targets] ->
+          key = String.trim(source)
+
+          list =
+            targets
+            |> String.split(",", trim: true)
+            |> Enum.map(&String.trim/1)
+            |> Enum.reject(&(&1 == ""))
+
+          if key != "" and list != [], do: Map.put(acc, key, list), else: acc
+
+        _ ->
+          acc
+      end
+    end)
+  end
+
+  defp format_fallbacks_text(fallbacks) when is_map(fallbacks) do
+    fallbacks
+    |> Enum.sort_by(fn {k, _} -> k end)
+    |> Enum.map_join("\n", fn {k, v} -> "#{k}: #{Enum.join(List.wrap(v), ", ")}" end)
+  end
+
+  defp format_fallbacks_text(_), do: ""
 end

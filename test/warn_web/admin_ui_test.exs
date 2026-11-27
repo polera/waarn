@@ -17,8 +17,18 @@ defmodule WarnWeb.AdminUITest do
     DeploymentTracker.reset()
     Auth.put_master_key(nil)
     Config.put_models([])
+
+    Config.put_router_settings(%{
+      routing_strategy: :round_robin,
+      num_retries: 1,
+      cooldown_time_ms: 30_000,
+      failure_threshold: 2,
+      fallbacks: %{}
+    })
+
     Config.put_cache_settings(%{enabled: false, ttl_seconds: 300})
     Config.put_guardrails([])
+    Config.put_classifier_settings(%{enabled: false, routes: %{}})
 
     on_exit(fn ->
       Auth.put_master_key(nil)
@@ -28,8 +38,18 @@ defmodule WarnWeb.AdminUITest do
       SpendLogger.reset()
       DeploymentTracker.reset()
       Config.put_models([])
+
+      Config.put_router_settings(%{
+        routing_strategy: :round_robin,
+        num_retries: 1,
+        cooldown_time_ms: 30_000,
+        failure_threshold: 2,
+        fallbacks: %{}
+      })
+
       Config.put_cache_settings(%{enabled: false, ttl_seconds: 300})
       Config.put_guardrails([])
+      Config.put_classifier_settings(%{enabled: false, routes: %{}})
     end)
 
     {:ok, conn: build_conn()}
@@ -468,5 +488,77 @@ defmodule WarnWeb.AdminUITest do
     |> render_click()
 
     assert Credentials.list_credentials() == []
+  end
+
+  test "updates router settings in ModelsLive and manages classifier routes in SettingsLive", %{
+    conn: conn
+  } do
+    {:ok, models_view, _html} = live(conn, "/models")
+
+    models_html =
+      models_view
+      |> form("form[phx-submit='save_router_settings']", %{
+        "routing_strategy" => "least_latency",
+        "num_retries" => "3",
+        "failure_threshold" => "4",
+        "cooldown_time_ms" => "45000",
+        "fallbacks" => "gpt-4o-mini: gemini-2.5-flash, claude-sonnet"
+      })
+      |> render_submit()
+
+    assert models_html =~ "Router settings updated"
+
+    assert %{
+             routing_strategy: :least_latency,
+             num_retries: 3,
+             failure_threshold: 4,
+             cooldown_time_ms: 45_000,
+             fallbacks: %{"gpt-4o-mini" => ["gemini-2.5-flash", "claude-sonnet"]}
+           } = Config.router_settings()
+
+    {:ok, settings_view, _html} = live(conn, "/settings")
+
+    created_html =
+      settings_view
+      |> form("form[phx-submit='save_route']", %{
+        "alias_name" => "coding",
+        "default_model" => "gpt-4o-mini",
+        "min_confidence" => "0.7",
+        "instructions" => "Route coding prompts",
+        "label_map" => "simple: gpt-4o-mini\ncomplex: claude-sonnet",
+        "criteria" => "simple: Quick Q&A\ncomplex: Refactoring",
+        "guardrail_nouls" => "prompt_injection | 0.9 | Detect jailbreak"
+      })
+      |> render_submit()
+
+    assert created_html =~ "coding"
+    assert created_html =~ "complex→claude-sonnet"
+
+    settings_view
+    |> element("button[phx-click='edit_route'][phx-value-name='coding']")
+    |> render_click()
+
+    updated_html =
+      settings_view
+      |> form("form[phx-submit='save_route']", %{
+        "alias_name" => "coding",
+        "default_model" => "claude-sonnet",
+        "min_confidence" => "0.8",
+        "instructions" => "Updated instructions",
+        "label_map" => "complex: claude-sonnet",
+        "criteria" => "complex: Hard tasks",
+        "guardrail_nouls" => ""
+      })
+      |> render_submit()
+
+    assert updated_html =~ "Classifier route coding updated"
+    assert Config.classifier_settings().routes["coding"].default_model == "claude-sonnet"
+    assert Config.classifier_settings().routes["coding"].min_confidence == 0.8
+
+    settings_view
+    |> element("button[phx-click='delete_route'][phx-value-name='coding']")
+    |> render_click()
+
+    assert Config.classifier_settings().routes == %{}
   end
 end

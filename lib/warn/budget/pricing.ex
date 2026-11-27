@@ -27,16 +27,37 @@ defmodule Warn.Budget.Pricing do
   end
 
   def lookup(model) when is_binary(model) do
-    case Map.fetch(@prices, model) do
+    case lookup_direct(model) do
       {:ok, rates} ->
         rates
 
       :error ->
-        Enum.find_value(@prices, {0.0, 0.0}, fn {prefix, rates} ->
-          if String.starts_with?(model, prefix), do: rates
-        end)
+        case String.split(model, "/", parts: 2) do
+          [_vendor, bare] ->
+            case lookup_direct(bare) do
+              {:ok, rates} -> rates
+              :error -> {0.0, 0.0}
+            end
+
+          _ ->
+            {0.0, 0.0}
+        end
     end
   end
 
   def lookup(_), do: {0.0, 0.0}
+
+  defp lookup_direct(model) do
+    case Map.fetch(@prices, model) do
+      {:ok, rates} ->
+        {:ok, rates}
+
+      :error ->
+        @prices
+        |> Enum.sort_by(fn {prefix, _} -> byte_size(prefix) end, :desc)
+        |> Enum.find_value(:error, fn {prefix, rates} ->
+          if String.starts_with?(model, prefix), do: {:ok, rates}
+        end)
+    end
+  end
 end

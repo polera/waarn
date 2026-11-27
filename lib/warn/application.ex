@@ -64,6 +64,7 @@ defmodule Warn.Application do
         {Task,
          fn ->
            Ecto.Migrator.run(Warn.Repo, :up, all: true)
+           Warn.Config.hydrate_from_repo()
            Warn.Auth.hydrate_from_repo()
            Warn.Credentials.hydrate_from_repo()
            Warn.Budget.hydrate_from_repo()

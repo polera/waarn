@@ -1,0 +1,19 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "warn/openrouter-auto",
+  "providers": {
+    "warn": {
+      "name": "warn",
+      "env": ["WARN_API_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:4000/v1",
+      },
+      "models": {
+        "openrouter-auto": { "name": "OpenRouter Auto (via warn)" },
+        "auto": { "name": "warn Auto Router" },
+        "gemini4-neon": { "name": "Gemini 4 Neon" }
+      },
+    },
+  },
+}
