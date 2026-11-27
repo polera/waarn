@@ -31,7 +31,7 @@ build-image:
 
 up:
 	mkdir -p .data/postgres
-	$(COMPOSE_TOOL) -f compose.yaml up --build
+	$(COMPOSE_TOOL) -f compose.yaml up --build --force-recreate
 
 down:
 	$(COMPOSE_TOOL) -f compose.yaml down

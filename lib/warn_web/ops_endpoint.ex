@@ -16,7 +16,8 @@ defmodule WarnWeb.OpsEndpoint do
     at: "/assets",
     from: :warn,
     gzip: false,
-    only: ~w(admin.css admin.js)
+    only: ~w(admin.css admin.js),
+    headers: %{"cache-control" => "no-cache"}
 
   plug Plug.Static,
     at: "/assets/phoenix",

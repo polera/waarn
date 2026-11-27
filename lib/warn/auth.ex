@@ -141,6 +141,9 @@ defmodule Warn.Auth do
     with {:ok, record} <- get_key_info(raw_key_or_id) do
       updated =
         record
+        |> maybe_update(:organization_id, params, "organization_id", &blank_to_nil/1)
+        |> maybe_update(:team_id, params, "team_id", &blank_to_nil/1)
+        |> maybe_update(:user_id, params, "user_id", &blank_to_nil/1)
         |> maybe_update(:allowed_models, params, "allowed_models", &List.wrap/1)
         |> maybe_update(:max_budget_usd, params, "max_budget_usd", &parse_float/1)
         |> maybe_update(:rpm_limit, params, "rpm_limit", &parse_int/1)
@@ -150,6 +153,7 @@ defmodule Warn.Auth do
 
       :ets.insert(@table, {{:key, record.key_hash}, updated})
       Warn.Cluster.broadcast({:key_upsert, updated})
+      persist_async(fn -> AuthQueries.update_api_key(dump_uuids(Map.delete(updated, :type))) end)
       {:ok, updated}
     end
   end
@@ -271,14 +275,71 @@ defmodule Warn.Auth do
       updated_at: now
     }
 
-    :ets.insert(@table, {{:org, org.id}, org})
+    apply_remote_org_upsert(org)
+    Warn.Cluster.broadcast({:org_upsert, org})
     persist_async(fn -> AuthQueries.insert_organization(dump_uuids(org)) end)
     {:ok, org}
+  end
+
+  def update_organization(id, params) when is_binary(id) do
+    case get_organization(id) do
+      nil ->
+        {:error, :not_found}
+
+      org ->
+        updated =
+          org
+          |> maybe_update(:name, params, "name", &non_empty_string(&1, org.name))
+          |> maybe_update(:max_budget_usd, params, "max_budget_usd", &parse_float/1)
+          |> maybe_update(:budget_reset_at, params, "budget_reset_at", &parse_datetime/1)
+          |> Map.put(:updated_at, DateTime.utc_now())
+
+        apply_remote_org_upsert(updated)
+        Warn.Cluster.broadcast({:org_upsert, updated})
+        persist_async(fn -> AuthQueries.update_organization(dump_uuids(updated)) end)
+        {:ok, updated}
+    end
+  end
+
+  def delete_organization(id) when is_binary(id) do
+    case get_organization(id) do
+      nil ->
+        {:error, :not_found}
+
+      _org ->
+        apply_remote_org_delete(id)
+        Warn.Cluster.broadcast({:org_delete, id})
+        persist_async(fn -> AuthQueries.delete_organization(dump_uuids(%{id: id})) end)
+        :ok
+    end
+  end
+
+  def apply_remote_org_upsert(org) do
+    :ets.insert(@table, {{:org, org.id}, org})
+    :ok
+  end
+
+  def apply_remote_org_delete(id) do
+    :ets.delete(@table, {:org, id})
+
+    list_teams()
+    |> Enum.filter(&(&1.organization_id == id))
+    |> Enum.each(fn team -> apply_remote_team_delete(team.id) end)
+
+    list_keys()
+    |> Enum.filter(&(&1.organization_id == id))
+    |> Enum.each(fn key ->
+      updated = %{key | organization_id: nil}
+      :ets.insert(@table, {{:key, key.key_hash}, updated})
+    end)
+
+    :ok
   end
 
   def list_organizations do
     :ets.match_object(@table, {{:org, :_}, :_})
     |> Enum.map(fn {_, org} -> org end)
+    |> Enum.sort_by(& &1.inserted_at, {:desc, DateTime})
   end
 
   def get_organization(nil), do: nil
@@ -295,7 +356,7 @@ defmodule Warn.Auth do
 
     team = %{
       id: Ecto.UUID.generate(),
-      organization_id: params["organization_id"],
+      organization_id: blank_to_nil(params["organization_id"]),
       name: params["name"] || "default",
       max_budget_usd: parse_float(params["max_budget_usd"]),
       rpm_limit: parse_int(params["rpm_limit"]),
@@ -304,14 +365,74 @@ defmodule Warn.Auth do
       updated_at: now
     }
 
-    :ets.insert(@table, {{:team, team.id}, team})
+    apply_remote_team_upsert(team)
+    Warn.Cluster.broadcast({:team_upsert, team})
     persist_async(fn -> AuthQueries.insert_team(dump_uuids(team)) end)
     {:ok, team}
+  end
+
+  def update_team(id, params) when is_binary(id) do
+    case get_team(id) do
+      nil ->
+        {:error, :not_found}
+
+      team ->
+        updated =
+          team
+          |> maybe_update(:organization_id, params, "organization_id", &blank_to_nil/1)
+          |> maybe_update(:name, params, "name", &non_empty_string(&1, team.name))
+          |> maybe_update(:max_budget_usd, params, "max_budget_usd", &parse_float/1)
+          |> maybe_update(:rpm_limit, params, "rpm_limit", &parse_int/1)
+          |> maybe_update(:tpm_limit, params, "tpm_limit", &parse_int/1)
+          |> Map.put(:updated_at, DateTime.utc_now())
+
+        apply_remote_team_upsert(updated)
+        Warn.Cluster.broadcast({:team_upsert, updated})
+        persist_async(fn -> AuthQueries.update_team(dump_uuids(updated)) end)
+        {:ok, updated}
+    end
+  end
+
+  def delete_team(id) when is_binary(id) do
+    case get_team(id) do
+      nil ->
+        {:error, :not_found}
+
+      _team ->
+        apply_remote_team_delete(id)
+        Warn.Cluster.broadcast({:team_delete, id})
+        persist_async(fn -> AuthQueries.delete_team(dump_uuids(%{id: id})) end)
+        :ok
+    end
+  end
+
+  def apply_remote_team_upsert(team) do
+    :ets.insert(@table, {{:team, team.id}, team})
+    :ok
+  end
+
+  def apply_remote_team_delete(id) do
+    :ets.delete(@table, {:team, id})
+
+    list_users()
+    |> Enum.filter(&(&1.team_id == id))
+    |> Enum.each(fn user ->
+      :ets.insert(@table, {{:user, user.id}, %{user | team_id: nil}})
+    end)
+
+    list_keys()
+    |> Enum.filter(&(&1.team_id == id))
+    |> Enum.each(fn key ->
+      :ets.insert(@table, {{:key, key.key_hash}, %{key | team_id: nil}})
+    end)
+
+    :ok
   end
 
   def list_teams do
     :ets.match_object(@table, {{:team, :_}, :_})
     |> Enum.map(fn {_, team} -> team end)
+    |> Enum.sort_by(& &1.inserted_at, {:desc, DateTime})
   end
 
   def get_team(nil), do: nil
@@ -328,22 +449,84 @@ defmodule Warn.Auth do
 
     user = %{
       id: Ecto.UUID.generate(),
-      team_id: params["team_id"],
+      team_id: blank_to_nil(params["team_id"]),
       email: params["email"] || "",
-      role: params["role"] || "member",
+      role: non_empty_string(params["role"], "member"),
       max_budget_usd: parse_float(params["max_budget_usd"]),
       inserted_at: now,
       updated_at: now
     }
 
-    :ets.insert(@table, {{:user, user.id}, user})
+    apply_remote_user_upsert(user)
+    Warn.Cluster.broadcast({:user_upsert, user})
     persist_async(fn -> AuthQueries.insert_user(dump_uuids(user)) end)
     {:ok, user}
+  end
+
+  def update_user(id, params) when is_binary(id) do
+    case get_user(id) do
+      nil ->
+        {:error, :not_found}
+
+      user ->
+        updated =
+          user
+          |> maybe_update(:team_id, params, "team_id", &blank_to_nil/1)
+          |> maybe_update(:email, params, "email", &non_empty_string(&1, user.email))
+          |> maybe_update(:role, params, "role", &non_empty_string(&1, user.role))
+          |> maybe_update(:max_budget_usd, params, "max_budget_usd", &parse_float/1)
+          |> Map.put(:updated_at, DateTime.utc_now())
+
+        apply_remote_user_upsert(updated)
+        Warn.Cluster.broadcast({:user_upsert, updated})
+        persist_async(fn -> AuthQueries.update_user(dump_uuids(updated)) end)
+        {:ok, updated}
+    end
+  end
+
+  def delete_user(id) when is_binary(id) do
+    case get_user(id) do
+      nil ->
+        {:error, :not_found}
+
+      _user ->
+        apply_remote_user_delete(id)
+        Warn.Cluster.broadcast({:user_delete, id})
+        persist_async(fn -> AuthQueries.delete_user(dump_uuids(%{id: id})) end)
+        :ok
+    end
+  end
+
+  def apply_remote_user_upsert(user) do
+    :ets.insert(@table, {{:user, user.id}, user})
+    :ok
+  end
+
+  def apply_remote_user_delete(id) do
+    :ets.delete(@table, {:user, id})
+
+    list_keys()
+    |> Enum.filter(&(&1.user_id == id))
+    |> Enum.each(fn key ->
+      :ets.insert(@table, {{:key, key.key_hash}, %{key | user_id: nil}})
+    end)
+
+    :ok
   end
 
   def list_users do
     :ets.match_object(@table, {{:user, :_}, :_})
     |> Enum.map(fn {_, user} -> user end)
+    |> Enum.sort_by(& &1.inserted_at, {:desc, DateTime})
+  end
+
+  def get_user(nil), do: nil
+
+  def get_user(id) do
+    case :ets.lookup(@table, {:user, id}) do
+      [{_, user}] -> user
+      [] -> nil
+    end
   end
 
   def hash_key(raw_key) do
@@ -413,6 +596,23 @@ defmodule Warn.Auth do
       end
     end)
   end
+
+  defp blank_to_nil(nil), do: nil
+  defp blank_to_nil(""), do: nil
+
+  defp blank_to_nil(val) when is_binary(val),
+    do: String.trim(val) |> then(&if(&1 == "", do: nil, else: &1))
+
+  defp blank_to_nil(val), do: val
+
+  defp non_empty_string(val, fallback) when is_binary(val) do
+    case String.trim(val) do
+      "" -> fallback
+      trimmed -> trimmed
+    end
+  end
+
+  defp non_empty_string(_, fallback), do: fallback
 
   defp maybe_update(record, field, params, key, transform) do
     if Map.has_key?(params, key) do

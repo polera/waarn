@@ -44,12 +44,18 @@ defmodule WarnWeb.Router do
 
     post "/organization/new", AdminController, :create_organization
     get "/organization/list", AdminController, :list_organizations
+    post "/organization/update", AdminController, :update_organization
+    post "/organization/delete", AdminController, :delete_organization
 
     post "/team/new", AdminController, :create_team
     get "/team/list", AdminController, :list_teams
+    post "/team/update", AdminController, :update_team
+    post "/team/delete", AdminController, :delete_team
 
     post "/user/new", AdminController, :create_user
     get "/user/list", AdminController, :list_users
+    post "/user/update", AdminController, :update_user
+    post "/user/delete", AdminController, :delete_user
 
     get "/spend/logs", AdminController, :spend_logs
     get "/spend/summary", AdminController, :spend_summary

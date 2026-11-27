@@ -69,6 +69,34 @@ defmodule Warn.Cluster do
     Auth.apply_remote_key_delete(key_hash, id)
   end
 
+  defp apply_event({:org_upsert, org}) do
+    Auth.apply_remote_org_upsert(org)
+  end
+
+  defp apply_event({:org_delete, id}) do
+    Auth.apply_remote_org_delete(id)
+  end
+
+  defp apply_event({:team_upsert, team}) do
+    Auth.apply_remote_team_upsert(team)
+  end
+
+  defp apply_event({:team_delete, id}) do
+    Auth.apply_remote_team_delete(id)
+  end
+
+  defp apply_event({:user_upsert, user}) do
+    Auth.apply_remote_user_upsert(user)
+  end
+
+  defp apply_event({:user_delete, id}) do
+    Auth.apply_remote_user_delete(id)
+  end
+
+  defp apply_event({:models, models}) do
+    Config.apply_remote_models(models)
+  end
+
   defp apply_event({:spend_add, scope_key, amount}) do
     Budget.apply_remote_spend(scope_key, amount)
   end

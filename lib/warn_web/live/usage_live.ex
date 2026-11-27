@@ -35,49 +35,53 @@ defmodule WarnWeb.UsageLive do
 
       <section class="card">
         <h2>Spend by Model</h2>
-        <table>
-          <thead><tr><th>Model</th><th>Requests</th><th>Tokens</th><th>Spend (USD)</th></tr></thead>
-          <tbody>
-            <%= for row <- @by_model do %>
-              <tr>
-                <td class="mono"><%= row.model %></td>
-                <td class="mono"><%= row.requests %></td>
-                <td class="mono"><%= row.tokens %></td>
-                <td class="mono">$<%= :erlang.float_to_binary(row.spend * 1.0, decimals: 6) %></td>
-              </tr>
-            <% end %>
-          </tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Model</th><th>Requests</th><th>Tokens</th><th>Spend (USD)</th></tr></thead>
+            <tbody>
+              <%= for row <- @by_model do %>
+                <tr>
+                  <td class="mono"><%= row.model %></td>
+                  <td class="mono"><%= row.requests %></td>
+                  <td class="mono"><%= row.tokens %></td>
+                  <td class="mono">$<%= :erlang.float_to_binary(row.spend * 1.0, decimals: 6) %></td>
+                </tr>
+              <% end %>
+            </tbody>
+          </table>
+        </div>
       </section>
 
       <section class="card">
         <h2>Audit Logs</h2>
-        <table>
-          <thead>
-            <tr>
-              <th>Time</th>
-              <th>Model</th>
-              <th>Provider</th>
-              <th>Prompt / Completion</th>
-              <th>Latency</th>
-              <th>Spend</th>
-              <th>Status</th>
-            </tr>
-          </thead>
-          <tbody>
-            <%= for log <- @logs do %>
+        <div class="table-wrap">
+          <table>
+            <thead>
               <tr>
-                <td class="mono"><%= Calendar.strftime(log.inserted_at, "%H:%M:%S") %></td>
-                <td class="mono"><%= log.model_name %></td>
-                <td><%= log.provider %></td>
-                <td class="mono"><%= log.prompt_tokens %> / <%= log.completion_tokens %></td>
-                <td class="mono"><%= log.latency_ms %>ms</td>
-                <td class="mono">$<%= :erlang.float_to_binary(log.spend_usd * 1.0, decimals: 6) %></td>
-                <td><span class={"pill pill-#{log.status}"}><%= log.status %></span></td>
+                <th>Time</th>
+                <th>Model</th>
+                <th>Provider</th>
+                <th>Prompt / Completion</th>
+                <th>Latency</th>
+                <th>Spend</th>
+                <th>Status</th>
               </tr>
-            <% end %>
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              <%= for log <- @logs do %>
+                <tr>
+                  <td class="mono"><%= Calendar.strftime(log.inserted_at, "%H:%M:%S") %></td>
+                  <td class="mono"><%= log.model_name %></td>
+                  <td><%= log.provider %></td>
+                  <td class="mono"><%= log.prompt_tokens %> / <%= log.completion_tokens %></td>
+                  <td class="mono"><%= log.latency_ms %>ms</td>
+                  <td class="mono">$<%= :erlang.float_to_binary(log.spend_usd * 1.0, decimals: 6) %></td>
+                  <td><span class={"pill pill-#{log.status}"}><%= log.status %></span></td>
+                </tr>
+              <% end %>
+            </tbody>
+          </table>
+        </div>
       </section>
     </div>
     """

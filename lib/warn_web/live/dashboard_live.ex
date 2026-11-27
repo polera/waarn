@@ -70,32 +70,34 @@ defmodule WarnWeb.DashboardLive do
         <%= if @recent_logs == [] do %>
           <p class="muted">No requests recorded yet.</p>
         <% else %>
-          <table>
-            <thead>
-              <tr>
-                <th>Time (UTC)</th>
-                <th>Model</th>
-                <th>Provider</th>
-                <th>Tokens</th>
-                <th>Latency</th>
-                <th>Spend</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              <%= for log <- @recent_logs do %>
+          <div class="table-wrap">
+            <table>
+              <thead>
                 <tr>
-                  <td class="mono"><%= Calendar.strftime(log.inserted_at, "%H:%M:%S") %></td>
-                  <td class="mono"><%= log.model_name %></td>
-                  <td><%= log.provider %></td>
-                  <td class="mono"><%= log.total_tokens %></td>
-                  <td class="mono"><%= log.latency_ms %>ms</td>
-                  <td class="mono">$<%= :erlang.float_to_binary(log.spend_usd * 1.0, decimals: 6) %></td>
-                  <td><span class={"pill pill-#{log.status}"}><%= log.status %></span></td>
+                  <th>Time (UTC)</th>
+                  <th>Model</th>
+                  <th>Provider</th>
+                  <th>Tokens</th>
+                  <th>Latency</th>
+                  <th>Spend</th>
+                  <th>Status</th>
                 </tr>
-              <% end %>
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                <%= for log <- @recent_logs do %>
+                  <tr>
+                    <td class="mono"><%= Calendar.strftime(log.inserted_at, "%H:%M:%S") %></td>
+                    <td class="mono"><%= log.model_name %></td>
+                    <td><%= log.provider %></td>
+                    <td class="mono"><%= log.total_tokens %></td>
+                    <td class="mono"><%= log.latency_ms %>ms</td>
+                    <td class="mono">$<%= :erlang.float_to_binary(log.spend_usd * 1.0, decimals: 6) %></td>
+                    <td><span class={"pill pill-#{log.status}"}><%= log.status %></span></td>
+                  </tr>
+                <% end %>
+              </tbody>
+            </table>
+          </div>
         <% end %>
       </section>
     </div>

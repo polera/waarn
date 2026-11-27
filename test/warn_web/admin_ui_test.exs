@@ -6,15 +6,17 @@ defmodule WarnWeb.AdminUITest do
   import Phoenix.ConnTest
   import Phoenix.LiveViewTest
 
-  alias Warn.{Auth, Cache, Config, SpendLogger}
+  alias Warn.{Auth, Cache, Config, Credentials, SpendLogger}
   alias Warn.Router.DeploymentTracker
 
   setup do
     Auth.reset()
     Cache.reset()
+    Credentials.reset()
     SpendLogger.reset()
     DeploymentTracker.reset()
     Auth.put_master_key(nil)
+    Config.put_models([])
     Config.put_cache_settings(%{enabled: false, ttl_seconds: 300})
     Config.put_guardrails([])
 
@@ -22,8 +24,10 @@ defmodule WarnWeb.AdminUITest do
       Auth.put_master_key(nil)
       Auth.reset()
       Cache.reset()
+      Credentials.reset()
       SpendLogger.reset()
       DeploymentTracker.reset()
+      Config.put_models([])
       Config.put_cache_settings(%{enabled: false, ttl_seconds: 300})
       Config.put_guardrails([])
     end)
@@ -92,6 +96,14 @@ defmodule WarnWeb.AdminUITest do
       assert conn.status == 200
       assert byte_size(conn.resp_body) > 0
     end
+
+    css_conn = get(build_conn(), "/assets/admin.css")
+    assert Plug.Conn.get_resp_header(css_conn, "cache-control") == ["no-cache"]
+
+    page_conn = get(build_conn(), "/")
+    assert page_conn.resp_body =~ ~r"/assets/admin\.css\?v=[0-9a-f]{12}"
+    assert page_conn.resp_body =~ ~r"/assets/admin\.js\?v=[0-9a-f]{12}"
+    assert page_conn.resp_body =~ "phx-track-static"
   end
 
   test "generates and revokes virtual keys in KeysLive", %{conn: conn} do
@@ -212,5 +224,249 @@ defmodule WarnWeb.AdminUITest do
              %{type: :max_tokens, max_tokens_limit: 512},
              %{type: :pii_redaction, redact_input: true, redact_output: true}
            ] = Config.guardrails()
+  end
+
+  test "supports full CRUD for orgs, teams, and users in AccessLive", %{conn: conn} do
+    {:ok, view, _html} = live(conn, "/access")
+
+    view
+    |> form("form[phx-submit='create_org']", %{"name" => "Acme", "max_budget_usd" => "100"})
+    |> render_submit()
+
+    [org] = Auth.list_organizations()
+
+    view
+    |> element("button[phx-click='edit_org'][phx-value-id='#{org.id}']")
+    |> render_click()
+
+    updated_org_html =
+      view
+      |> form("form[phx-submit='update_org']", %{
+        "name" => "Acme Global",
+        "max_budget_usd" => "250.5"
+      })
+      |> render_submit()
+
+    assert updated_org_html =~ "Acme Global"
+    assert Auth.get_organization(org.id).max_budget_usd == 250.5
+
+    view
+    |> form("form[phx-submit='create_team']", %{
+      "name" => "Core",
+      "organization_id" => org.id,
+      "max_budget_usd" => "50",
+      "rpm_limit" => "60",
+      "tpm_limit" => "50000"
+    })
+    |> render_submit()
+
+    [team] = Auth.list_teams()
+
+    view
+    |> element("button[phx-click='edit_team'][phx-value-id='#{team.id}']")
+    |> render_click()
+
+    updated_team_html =
+      view
+      |> form("form[phx-submit='update_team']", %{
+        "name" => "Platform Eng",
+        "organization_id" => org.id,
+        "rpm_limit" => "120"
+      })
+      |> render_submit()
+
+    assert updated_team_html =~ "Platform Eng"
+    assert Auth.get_team(team.id).rpm_limit == 120
+
+    view
+    |> form("form[phx-submit='create_user']", %{
+      "email" => "eng@acme.test",
+      "team_id" => team.id,
+      "role" => "member",
+      "max_budget_usd" => "20"
+    })
+    |> render_submit()
+
+    [user] = Auth.list_users()
+
+    view
+    |> element("button[phx-click='edit_user'][phx-value-id='#{user.id}']")
+    |> render_click()
+
+    updated_user_html =
+      view
+      |> form("form[phx-submit='update_user']", %{
+        "email" => "lead@acme.test",
+        "team_id" => team.id,
+        "role" => "admin",
+        "max_budget_usd" => "75"
+      })
+      |> render_submit()
+
+    assert updated_user_html =~ "lead@acme.test"
+    assert Auth.get_user(user.id).role == "admin"
+    assert Auth.get_user(user.id).max_budget_usd == 75.0
+
+    view
+    |> element("button[phx-click='delete_user'][phx-value-id='#{user.id}']")
+    |> render_click()
+
+    assert Auth.list_users() == []
+
+    view
+    |> element("button[phx-click='delete_org'][phx-value-id='#{org.id}']")
+    |> render_click()
+
+    assert Auth.list_organizations() == []
+    assert Auth.list_teams() == []
+  end
+
+  test "edits virtual key limits and scope in KeysLive", %{conn: conn} do
+    {:ok, org} = Auth.create_organization(%{"name" => "OrgA"})
+    {:ok, team} = Auth.create_team(%{"name" => "TeamA", "organization_id" => org.id})
+    {:ok, user} = Auth.create_user(%{"email" => "u@orga.test", "team_id" => team.id})
+
+    {:ok, view, _html} = live(conn, "/keys")
+
+    view
+    |> form("form[phx-submit='generate']", %{
+      "allowed_models" => "gpt-4o-mini",
+      "rpm_limit" => "10"
+    })
+    |> render_submit()
+
+    [key] = Auth.list_keys()
+
+    view
+    |> element("button[phx-click='edit_key'][phx-value-id='#{key.id}']")
+    |> render_click()
+
+    updated_html =
+      view
+      |> form("form[phx-submit='update_key']", %{
+        "allowed_models" => "gpt-4o, claude-sonnet",
+        "max_budget_usd" => "42.5",
+        "rpm_limit" => "90",
+        "tpm_limit" => "150000",
+        "organization_id" => org.id,
+        "team_id" => team.id,
+        "user_id" => user.id
+      })
+      |> render_submit()
+
+    assert updated_html =~ "gpt-4o, claude-sonnet"
+    assert updated_html =~ "OrgA / TeamA / u@orga.test"
+
+    {:ok, refreshed} = Auth.get_key_info(key.id)
+    assert refreshed.allowed_models == ["gpt-4o", "claude-sonnet"]
+    assert refreshed.max_budget_usd == 42.5
+    assert refreshed.rpm_limit == 90
+    assert refreshed.tpm_limit == 150_000
+    assert refreshed.organization_id == org.id
+    assert refreshed.team_id == team.id
+    assert refreshed.user_id == user.id
+  end
+
+  test "creates, updates, and deletes model deployments in ModelsLive", %{conn: conn} do
+    {:ok, view, _html} = live(conn, "/models")
+
+    created_html =
+      view
+      |> form("form[phx-submit='save_deployment']", %{
+        "model_name" => "fast-chat",
+        "provider" => "openai",
+        "model" => "gpt-4o-mini",
+        "credential_name" => "openai-default",
+        "priority" => "1",
+        "weight" => "5"
+      })
+      |> render_submit()
+
+    assert created_html =~ "fast-chat"
+    assert created_html =~ "openai-default"
+
+    [dep] = Config.list_all_deployments()
+
+    view
+    |> element("button[phx-click='edit_deployment'][phx-value-id='#{dep.id}']")
+    |> render_click()
+
+    updated_html =
+      view
+      |> form("form[phx-submit='save_deployment']", %{
+        "model_name" => "fast-chat",
+        "provider" => "anthropic",
+        "model" => "claude-sonnet-4-20250514",
+        "credential_name" => "anthropic-default",
+        "priority" => "0",
+        "weight" => "10"
+      })
+      |> render_submit()
+
+    assert updated_html =~ "claude-sonnet-4-20250514"
+    assert updated_html =~ "anthropic-default"
+
+    {:ok, refreshed} = Config.get_deployment(dep.id)
+    assert refreshed.provider == :anthropic
+    assert refreshed.weight == 10
+
+    deleted_html =
+      view
+      |> element("button[phx-click='delete_deployment'][phx-value-id='#{dep.id}']")
+      |> render_click()
+
+    assert deleted_html =~ "No model deployments configured yet."
+    assert Config.list_all_deployments() == []
+  end
+
+  test "creates, updates without wiping untouched secrets, and deletes credentials in SettingsLive",
+       %{conn: conn} do
+    {:ok, view, _html} = live(conn, "/settings")
+
+    view
+    |> form("form[phx-submit='save_credential']", %{
+      "name" => "primary-key",
+      "provider" => "openai",
+      "api_key" => "sk-initial-secret-1234"
+    })
+    |> render_submit()
+
+    assert {:ok, %{api_key: "sk-initial-secret-1234"}} = Credentials.fetch_secrets("primary-key")
+
+    view
+    |> element("button[phx-click='edit_credential'][phx-value-name='primary-key']")
+    |> render_click()
+
+    updated_html =
+      view
+      |> form("form[phx-submit='update_credential']", %{
+        "name" => "primary-key",
+        "provider" => "anthropic",
+        "api_key" => ""
+      })
+      |> render_submit()
+
+    assert updated_html =~ "anthropic"
+    assert {:ok, %{api_key: "sk-initial-secret-1234"}} = Credentials.fetch_secrets("primary-key")
+
+    view
+    |> element("button[phx-click='edit_credential'][phx-value-name='primary-key']")
+    |> render_click()
+
+    view
+    |> form("form[phx-submit='update_credential']", %{
+      "name" => "primary-key",
+      "provider" => "anthropic",
+      "api_key" => "sk-rotated-secret-9876"
+    })
+    |> render_submit()
+
+    assert {:ok, %{api_key: "sk-rotated-secret-9876"}} = Credentials.fetch_secrets("primary-key")
+
+    view
+    |> element("button[phx-click='delete_credential'][phx-value-name='primary-key']")
+    |> render_click()
+
+    assert Credentials.list_credentials() == []
   end
 end

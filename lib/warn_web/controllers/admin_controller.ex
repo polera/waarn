@@ -90,6 +90,40 @@ defmodule WarnWeb.AdminController do
     json(conn, %{data: orgs})
   end
 
+  operation(:update_organization,
+    summary: "Update an organization",
+    responses: [ok: {"Organization", "application/json", %OpenApiSpex.Schema{type: :object}}]
+  )
+
+  def update_organization(conn, %{"id" => id} = params) do
+    case Auth.update_organization(id, params) do
+      {:ok, org} ->
+        json(conn, serialize_record(org))
+
+      {:error, :not_found} ->
+        conn
+        |> put_status(404)
+        |> json(%{error: %{message: "organization not found", type: "not_found"}})
+    end
+  end
+
+  operation(:delete_organization,
+    summary: "Delete an organization",
+    responses: [ok: {"Deleted", "application/json", %OpenApiSpex.Schema{type: :object}}]
+  )
+
+  def delete_organization(conn, %{"id" => id}) do
+    case Auth.delete_organization(id) do
+      :ok ->
+        json(conn, %{deleted: true})
+
+      {:error, :not_found} ->
+        conn
+        |> put_status(404)
+        |> json(%{error: %{message: "organization not found", type: "not_found"}})
+    end
+  end
+
   operation(:create_team,
     summary: "Create a team",
     responses: [ok: {"Team", "application/json", %OpenApiSpex.Schema{type: :object}}]
@@ -110,6 +144,40 @@ defmodule WarnWeb.AdminController do
     json(conn, %{data: teams})
   end
 
+  operation(:update_team,
+    summary: "Update a team",
+    responses: [ok: {"Team", "application/json", %OpenApiSpex.Schema{type: :object}}]
+  )
+
+  def update_team(conn, %{"id" => id} = params) do
+    case Auth.update_team(id, params) do
+      {:ok, team} ->
+        json(conn, serialize_record(team))
+
+      {:error, :not_found} ->
+        conn
+        |> put_status(404)
+        |> json(%{error: %{message: "team not found", type: "not_found"}})
+    end
+  end
+
+  operation(:delete_team,
+    summary: "Delete a team",
+    responses: [ok: {"Deleted", "application/json", %OpenApiSpex.Schema{type: :object}}]
+  )
+
+  def delete_team(conn, %{"id" => id}) do
+    case Auth.delete_team(id) do
+      :ok ->
+        json(conn, %{deleted: true})
+
+      {:error, :not_found} ->
+        conn
+        |> put_status(404)
+        |> json(%{error: %{message: "team not found", type: "not_found"}})
+    end
+  end
+
   operation(:create_user,
     summary: "Create a user",
     responses: [ok: {"User", "application/json", %OpenApiSpex.Schema{type: :object}}]
@@ -128,6 +196,40 @@ defmodule WarnWeb.AdminController do
   def list_users(conn, _params) do
     users = Enum.map(Auth.list_users(), &serialize_record/1)
     json(conn, %{data: users})
+  end
+
+  operation(:update_user,
+    summary: "Update a user",
+    responses: [ok: {"User", "application/json", %OpenApiSpex.Schema{type: :object}}]
+  )
+
+  def update_user(conn, %{"id" => id} = params) do
+    case Auth.update_user(id, params) do
+      {:ok, user} ->
+        json(conn, serialize_record(user))
+
+      {:error, :not_found} ->
+        conn
+        |> put_status(404)
+        |> json(%{error: %{message: "user not found", type: "not_found"}})
+    end
+  end
+
+  operation(:delete_user,
+    summary: "Delete a user",
+    responses: [ok: {"Deleted", "application/json", %OpenApiSpex.Schema{type: :object}}]
+  )
+
+  def delete_user(conn, %{"id" => id}) do
+    case Auth.delete_user(id) do
+      :ok ->
+        json(conn, %{deleted: true})
+
+      {:error, :not_found} ->
+        conn
+        |> put_status(404)
+        |> json(%{error: %{message: "user not found", type: "not_found"}})
+    end
   end
 
   operation(:spend_logs,

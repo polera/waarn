@@ -64,6 +64,52 @@ defmodule Warn.Credentials do
     {:ok, public_view(record)}
   end
 
+  def update_credential(name, provider, secrets)
+      when is_binary(name) and name != "" and is_map(secrets) do
+    case :ets.lookup(@table, name) do
+      [{^name, existing}] ->
+        merged_secrets = Map.merge(existing.secrets, normalize_secrets(secrets))
+        now = DateTime.utc_now()
+        preview = build_preview(merged_secrets)
+        encrypted = encrypt(Jason.encode!(merged_secrets))
+
+        record = %{
+          existing
+          | provider: to_string(provider),
+            secrets: merged_secrets,
+            key_preview: preview,
+            updated_at: now
+        }
+
+        apply_remote_upsert(record)
+        Warn.Cluster.broadcast({:credential_upsert, record})
+
+        persist_async(fn ->
+          CredentialQueries.upsert_credential(%{
+            id: Ecto.UUID.dump!(record.id),
+            name: record.name,
+            provider: record.provider,
+            encrypted_payload: encrypted,
+            key_preview: preview,
+            inserted_at: record.inserted_at,
+            updated_at: now
+          })
+        end)
+
+        {:ok, public_view(record)}
+
+      [] ->
+        {:error, :not_found}
+    end
+  end
+
+  def get_credential(name) when is_binary(name) do
+    case :ets.lookup(@table, name) do
+      [{^name, record}] -> {:ok, public_view(record)}
+      [] -> {:error, :not_found}
+    end
+  end
+
   def delete_credential(name) when is_binary(name) do
     apply_remote_delete(name)
     Warn.Cluster.broadcast({:credential_delete, name})

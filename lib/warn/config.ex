@@ -76,6 +76,109 @@ defmodule Warn.Config do
     :ok
   end
 
+  def apply_remote_models(models) when is_map(models) do
+    :persistent_term.put(@models_key, models)
+    :ok
+  end
+
+  def get_deployment(id) when is_binary(id) do
+    case Enum.find(list_all_deployments(), &(&1.id == id)) do
+      nil -> {:error, :not_found}
+      dep -> {:ok, dep}
+    end
+  end
+
+  def upsert_deployment(params) when is_map(params) do
+    raw_id = blank_to_nil(params["id"] || params[:id])
+    id = raw_id || Ecto.UUID.generate()
+    existing = Enum.find(list_all_deployments(), &(&1.id == id))
+
+    model_name =
+      params["model_name"] || params[:model_name] || (existing && existing.model_name) || ""
+
+    provider =
+      parse_provider(
+        params["provider"] || params[:provider] || (existing && existing.provider) || :openai
+      )
+
+    model = params["model"] || params[:model] || (existing && existing.model) || ""
+
+    entry = %{
+      id: id,
+      model_name: String.trim(to_string(model_name)),
+      provider: provider,
+      model: String.trim(to_string(model)),
+      credential_name:
+        pick_optional(params, :credential_name, existing && Map.get(existing, :credential_name)),
+      api_base: pick_optional(params, :api_base, existing && Map.get(existing, :api_base)),
+      api_key: pick_optional(params, :api_key, existing && Map.get(existing, :api_key)),
+      project_id: pick_optional(params, :project_id, existing && Map.get(existing, :project_id)),
+      location:
+        pick_optional(params, :location, existing && Map.get(existing, :location)) ||
+          "us-central1",
+      credentials_file:
+        pick_optional(params, :credentials_file, existing && Map.get(existing, :credentials_file)),
+      access_token:
+        pick_optional(params, :access_token, existing && Map.get(existing, :access_token)),
+      region:
+        pick_optional(params, :region, existing && Map.get(existing, :region)) || "us-east-1",
+      aws_access_key_id:
+        pick_optional(
+          params,
+          :aws_access_key_id,
+          existing && Map.get(existing, :aws_access_key_id)
+        ),
+      aws_secret_access_key:
+        pick_optional(
+          params,
+          :aws_secret_access_key,
+          existing && Map.get(existing, :aws_secret_access_key)
+        ),
+      aws_session_token:
+        pick_optional(
+          params,
+          :aws_session_token,
+          existing && Map.get(existing, :aws_session_token)
+        ),
+      anthropic_version:
+        pick_optional(
+          params,
+          :anthropic_version,
+          existing && Map.get(existing, :anthropic_version)
+        ) ||
+          "2023-06-01",
+      weight: parse_int(params["weight"] || params[:weight], (existing && existing.weight) || 1),
+      priority:
+        parse_int(params["priority"] || params[:priority], (existing && existing.priority) || 0),
+      headers: (existing && Map.get(existing, :headers)) || %{}
+    }
+
+    updated_list =
+      list_all_deployments()
+      |> Enum.reject(&(&1.id == id))
+      |> Kernel.++([entry])
+
+    models = group_models(updated_list)
+    :persistent_term.put(@models_key, models)
+    Warn.Cluster.broadcast({:models, models})
+    persist_deployment_upsert(entry)
+    {:ok, entry}
+  end
+
+  def delete_deployment(id) when is_binary(id) do
+    deployments = list_all_deployments()
+
+    if Enum.any?(deployments, &(&1.id == id)) do
+      models = deployments |> Enum.reject(&(&1.id == id)) |> group_models()
+      :persistent_term.put(@models_key, models)
+      Warn.Cluster.broadcast({:models, models})
+      persist_deployment_delete(id)
+      :ok
+    else
+      {:error, :not_found}
+    end
+  end
+
   def put_router_settings(settings) when is_map(settings) do
     merged = Map.merge(@default_router_settings, settings)
     :persistent_term.put(@router_key, merged)
@@ -410,5 +513,89 @@ defmodule Warn.Config do
 
   defp interpolate_map(map) when is_map(map) do
     Map.new(map, fn {k, v} -> {to_string(k), interpolate(v)} end)
+  end
+
+  defp blank_to_nil(nil), do: nil
+  defp blank_to_nil(""), do: nil
+
+  defp blank_to_nil(val) when is_binary(val) do
+    case String.trim(val) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp blank_to_nil(val), do: val
+
+  defp pick_optional(params, atom_key, fallback) do
+    str_key = Atom.to_string(atom_key)
+
+    cond do
+      Map.has_key?(params, str_key) -> blank_to_nil(Map.get(params, str_key))
+      Map.has_key?(params, atom_key) -> blank_to_nil(Map.get(params, atom_key))
+      true -> fallback
+    end
+  end
+
+  defp persist_deployment_upsert(entry) do
+    if Process.whereis(Warn.Repo) != nil do
+      case Ecto.UUID.dump(entry.id) do
+        {:ok, bin_id} ->
+          now = DateTime.utc_now()
+
+          config =
+            Map.take(entry, [
+              :credential_name,
+              :api_base,
+              :project_id,
+              :location,
+              :region,
+              :anthropic_version
+            ])
+            |> Map.new(fn {k, v} -> {Atom.to_string(k), v} end)
+
+          Task.start(fn ->
+            try do
+              Warn.Queries.Deployments.upsert_deployment(%{
+                id: bin_id,
+                model_name: entry.model_name,
+                provider: to_string(entry.provider),
+                provider_model: entry.model,
+                config: config,
+                weight: entry.weight,
+                priority: entry.priority,
+                rpm_limit: nil,
+                tpm_limit: nil,
+                enabled: true,
+                inserted_at: now,
+                updated_at: now
+              })
+            rescue
+              _ -> :ok
+            end
+          end)
+
+        :error ->
+          :ok
+      end
+    end
+  end
+
+  defp persist_deployment_delete(id) do
+    if Process.whereis(Warn.Repo) != nil do
+      case Ecto.UUID.dump(id) do
+        {:ok, bin_id} ->
+          Task.start(fn ->
+            try do
+              Warn.Queries.Deployments.delete_deployment(id: bin_id)
+            rescue
+              _ -> :ok
+            end
+          end)
+
+        :error ->
+          :ok
+      end
+    end
   end
 end

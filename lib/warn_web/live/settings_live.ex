@@ -5,7 +5,10 @@ defmodule WarnWeb.SettingsLive do
 
   @impl true
   def mount(_params, _session, socket) do
-    {:ok, socket |> assign(active_tab: :settings, notice: nil) |> reload()}
+    {:ok,
+     socket
+     |> assign(active_tab: :settings, editing_credential: nil, notice: nil)
+     |> reload()}
   end
 
   @impl true
@@ -75,14 +78,7 @@ defmodule WarnWeb.SettingsLive do
     provider = String.trim(params["provider"] || "openai")
 
     if name != "" do
-      secrets = %{
-        "api_key" => params["api_key"],
-        "aws_access_key_id" => params["aws_access_key_id"],
-        "aws_secret_access_key" => params["aws_secret_access_key"],
-        "credentials_file" => params["credentials_file"]
-      }
-
-      {:ok, _} = Credentials.put_credential(name, provider, secrets)
+      {:ok, _} = Credentials.put_credential(name, provider, credential_secrets(params))
       {:noreply, socket |> assign(notice: "Credential #{name} saved") |> reload()}
     else
       {:noreply, assign(socket, notice: "Credential name is required")}
@@ -90,9 +86,55 @@ defmodule WarnWeb.SettingsLive do
   end
 
   @impl true
+  def handle_event("edit_credential", %{"name" => name}, socket) do
+    case Credentials.get_credential(name) do
+      {:ok, cred} ->
+        {:noreply, assign(socket, editing_credential: cred, notice: nil)}
+
+      {:error, :not_found} ->
+        {:noreply,
+         socket |> assign(editing_credential: nil, notice: "Credential not found") |> reload()}
+    end
+  end
+
+  @impl true
+  def handle_event("cancel_edit_credential", _params, socket) do
+    {:noreply, assign(socket, editing_credential: nil)}
+  end
+
+  @impl true
+  def handle_event("update_credential", params, socket) do
+    name = String.trim(params["name"] || "")
+    provider = String.trim(params["provider"] || "openai")
+
+    case Credentials.update_credential(name, provider, credential_secrets(params)) do
+      {:ok, _} ->
+        {:noreply,
+         socket
+         |> assign(editing_credential: nil, notice: "Credential #{name} updated")
+         |> reload()}
+
+      {:error, :not_found} ->
+        {:noreply,
+         socket
+         |> assign(editing_credential: nil, notice: "Credential #{name} not found")
+         |> reload()}
+    end
+  end
+
+  @impl true
   def handle_event("delete_credential", %{"name" => name}, socket) do
     :ok = Credentials.delete_credential(name)
-    {:noreply, socket |> assign(notice: "Credential #{name} deleted") |> reload()}
+
+    editing =
+      if socket.assigns.editing_credential && socket.assigns.editing_credential.name == name,
+        do: nil,
+        else: socket.assigns.editing_credential
+
+    {:noreply,
+     socket
+     |> assign(editing_credential: editing, notice: "Credential #{name} deleted")
+     |> reload()}
   end
 
   @impl true
@@ -105,10 +147,10 @@ defmodule WarnWeb.SettingsLive do
       </div>
 
       <%= if @notice do %>
-        <div class="card"><%= @notice %></div>
+        <div class="notice"><%= @notice %></div>
       <% end %>
 
-      <div class="form-grid">
+      <div class="card-grid">
         <section class="card">
           <h2>Response Cache</h2>
           <form phx-submit="save_cache">
@@ -119,8 +161,8 @@ defmodule WarnWeb.SettingsLive do
             </select>
             <label>TTL (seconds)</label>
             <input name="ttl_seconds" type="number" value={@cache.ttl_seconds} />
-            <div style="margin-top: 0.9rem; display: flex; gap: 0.5rem;">
-              <button type="submit" class="btn btn-primary" style="margin-top: 0;">Save Cache</button>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">Save Cache</button>
               <button type="button" phx-click="flush_cache" class="btn">Flush Cache</button>
             </div>
           </form>
@@ -136,7 +178,9 @@ defmodule WarnWeb.SettingsLive do
               <option value="true" selected={@pii_enabled}>Enabled</option>
               <option value="false" selected={!@pii_enabled}>Disabled</option>
             </select>
-            <button type="submit" class="btn btn-primary">Save Guardrails</button>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">Save Guardrails</button>
+            </div>
           </form>
         </section>
 
@@ -152,76 +196,129 @@ defmodule WarnWeb.SettingsLive do
             <input name="model" value={@classifier.model} />
             <label>Timeout (ms)</label>
             <input name="timeout_ms" type="number" value={@classifier.timeout_ms} />
-            <button type="submit" class="btn btn-primary">Save Classifier</button>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">Save Classifier</button>
+            </div>
           </form>
         </section>
       </div>
 
       <section class="card">
-        <h2>Provider Credentials</h2>
-        <form phx-submit="save_credential">
+        <h2>
+          <%= if @editing_credential,
+            do: "Edit Provider Credential (#{@editing_credential.name})",
+            else: "Provider Credentials" %>
+        </h2>
+        <form
+          id={if @editing_credential, do: "cred-form-#{@editing_credential.name}", else: "cred-form-new"}
+          phx-submit={if @editing_credential, do: "update_credential", else: "save_credential"}
+        >
           <div class="form-grid">
             <div>
               <label>Name</label>
-              <input name="name" required placeholder="openai-default" />
+              <input
+                name="name"
+                required
+                readonly={@editing_credential != nil}
+                value={@editing_credential && @editing_credential.name}
+                placeholder="openai-default"
+              />
             </div>
             <div>
               <label>Provider</label>
               <select name="provider">
-                <option value="openai">openai</option>
-                <option value="vertex">vertex</option>
-                <option value="anthropic">anthropic</option>
-                <option value="bedrock">bedrock</option>
-                <option value="jev">jev</option>
+                <%= for provider <- ["openai", "vertex", "anthropic", "bedrock", "jev"] do %>
+                  <option
+                    value={provider}
+                    selected={@editing_credential && @editing_credential.provider == provider}
+                  >
+                    <%= provider %>
+                  </option>
+                <% end %>
               </select>
             </div>
             <div>
               <label>API Key</label>
-              <input name="api_key" type="password" placeholder="sk-..." />
+              <input
+                name="api_key"
+                type="password"
+                placeholder={if @editing_credential, do: "Leave blank to keep existing", else: "sk-..."}
+              />
             </div>
             <div>
               <label>AWS Access Key ID</label>
-              <input name="aws_access_key_id" placeholder="AKIA..." />
+              <input
+                name="aws_access_key_id"
+                placeholder={if @editing_credential, do: "Leave blank to keep existing", else: "AKIA..."}
+              />
             </div>
             <div>
               <label>AWS Secret Access Key</label>
-              <input name="aws_secret_access_key" type="password" />
+              <input
+                name="aws_secret_access_key"
+                type="password"
+                placeholder={if @editing_credential, do: "Leave blank to keep existing", else: ""}
+              />
             </div>
             <div>
               <label>GCP Credentials Path</label>
-              <input name="credentials_file" placeholder="/secrets/gcp.json" />
+              <input
+                name="credentials_file"
+                placeholder={if @editing_credential, do: "Leave blank to keep existing", else: "/secrets/gcp.json"}
+              />
             </div>
           </div>
-          <button type="submit" class="btn btn-primary">Save Credential</button>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">
+              <%= if @editing_credential, do: "Update Credential", else: "Save Credential" %>
+            </button>
+            <%= if @editing_credential do %>
+              <button type="button" phx-click="cancel_edit_credential" class="btn">Cancel</button>
+            <% end %>
+          </div>
         </form>
 
         <%= if @credentials != [] do %>
-          <table style="margin-top: 1rem;">
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th>Provider</th>
-                <th>Preview</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              <%= for cred <- @credentials do %>
+          <div class="table-wrap" style="margin-top: 1rem;">
+            <table>
+              <thead>
                 <tr>
-                  <td class="mono"><%= cred.name %></td>
-                  <td><%= cred.provider %></td>
-                  <td class="mono"><%= cred.key_preview %></td>
-                  <td>
-                    <button phx-click="delete_credential" phx-value-name={cred.name} class="btn">Delete</button>
-                  </td>
+                  <th>Name</th>
+                  <th>Provider</th>
+                  <th>Preview</th>
+                  <th class="col-actions">Actions</th>
                 </tr>
-              <% end %>
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                <%= for cred <- @credentials do %>
+                  <tr>
+                    <td class="mono"><%= cred.name %></td>
+                    <td><%= cred.provider %></td>
+                    <td class="mono"><%= cred.key_preview %></td>
+                    <td class="col-actions">
+                      <div class="actions">
+                        <button phx-click="edit_credential" phx-value-name={cred.name} class="btn btn-sm">Edit</button>
+                        <button phx-click="delete_credential" phx-value-name={cred.name} class="btn btn-sm btn-danger">Delete</button>
+                      </div>
+                    </td>
+                  </tr>
+                <% end %>
+              </tbody>
+            </table>
+          </div>
         <% end %>
       </section>
     </div>
     """
+  end
+
+  defp credential_secrets(params) do
+    %{
+      "api_key" => params["api_key"],
+      "aws_access_key_id" => params["aws_access_key_id"],
+      "aws_secret_access_key" => params["aws_secret_access_key"],
+      "credentials_file" => params["credentials_file"]
+    }
   end
 
   defp reload(socket) do

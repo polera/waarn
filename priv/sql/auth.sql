@@ -7,6 +7,18 @@ SELECT id, name, max_budget_usd, budget_reset_at, inserted_at, updated_at
 FROM organizations
 ORDER BY inserted_at DESC;
 
+-- name: update_organization
+UPDATE organizations
+SET name = :name,
+    max_budget_usd = :max_budget_usd,
+    budget_reset_at = :budget_reset_at,
+    updated_at = :updated_at
+WHERE id = :id;
+
+-- name: delete_organization
+DELETE FROM organizations
+WHERE id = :id;
+
 -- name: insert_team
 INSERT INTO teams (id, organization_id, name, max_budget_usd, rpm_limit, tpm_limit, inserted_at, updated_at)
 VALUES (:id, :organization_id, :name, :max_budget_usd, :rpm_limit, :tpm_limit, :inserted_at, :updated_at);
@@ -16,6 +28,20 @@ SELECT id, organization_id, name, max_budget_usd, rpm_limit, tpm_limit, inserted
 FROM teams
 ORDER BY inserted_at DESC;
 
+-- name: update_team
+UPDATE teams
+SET organization_id = :organization_id,
+    name = :name,
+    max_budget_usd = :max_budget_usd,
+    rpm_limit = :rpm_limit,
+    tpm_limit = :tpm_limit,
+    updated_at = :updated_at
+WHERE id = :id;
+
+-- name: delete_team
+DELETE FROM teams
+WHERE id = :id;
+
 -- name: insert_user
 INSERT INTO users (id, team_id, email, role, max_budget_usd, inserted_at, updated_at)
 VALUES (:id, :team_id, :email, :role, :max_budget_usd, :inserted_at, :updated_at);
@@ -24,6 +50,19 @@ VALUES (:id, :team_id, :email, :role, :max_budget_usd, :inserted_at, :updated_at
 SELECT id, team_id, email, role, max_budget_usd, inserted_at, updated_at
 FROM users
 ORDER BY inserted_at DESC;
+
+-- name: update_user
+UPDATE users
+SET team_id = :team_id,
+    email = :email,
+    role = :role,
+    max_budget_usd = :max_budget_usd,
+    updated_at = :updated_at
+WHERE id = :id;
+
+-- name: delete_user
+DELETE FROM users
+WHERE id = :id;
 
 -- name: insert_api_key
 INSERT INTO api_keys (
@@ -92,6 +131,19 @@ SELECT
   updated_at
 FROM api_keys
 ORDER BY inserted_at DESC;
+
+-- name: update_api_key
+UPDATE api_keys
+SET organization_id = :organization_id,
+    team_id = :team_id,
+    user_id = :user_id,
+    allowed_models = :allowed_models,
+    max_budget_usd = :max_budget_usd,
+    rpm_limit = :rpm_limit,
+    tpm_limit = :tpm_limit,
+    expires_at = :expires_at,
+    updated_at = :updated_at
+WHERE key_hash = :key_hash;
 
 -- name: delete_api_key_by_hash
 DELETE FROM api_keys

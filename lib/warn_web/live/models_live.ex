@@ -1,7 +1,7 @@
 defmodule WarnWeb.ModelsLive do
   use Phoenix.LiveView
 
-  alias Warn.Config
+  alias Warn.{Config, Credentials}
   alias Warn.Router.DeploymentTracker
 
   @impl true
@@ -10,10 +10,63 @@ defmodule WarnWeb.ModelsLive do
      socket
      |> assign(
        active_tab: :models,
+       editing_deployment: nil,
+       notice: nil,
        playground_output: nil,
        playground_meta: nil,
        playground_error: nil
      )
+     |> reload()}
+  end
+
+  @impl true
+  def handle_event("save_deployment", params, socket) do
+    model_name = String.trim(params["model_name"] || "")
+    model = String.trim(params["model"] || "")
+
+    if model_name != "" and model != "" do
+      attrs = Map.put(params, "id", params["record_id"])
+      {:ok, dep} = Config.upsert_deployment(attrs)
+      action = if socket.assigns.editing_deployment, do: "updated", else: "created"
+
+      {:noreply,
+       socket
+       |> assign(editing_deployment: nil, notice: "Deployment #{dep.model_name} #{action}")
+       |> reload()}
+    else
+      {:noreply, assign(socket, notice: "Model alias and upstream model are required")}
+    end
+  end
+
+  @impl true
+  def handle_event("edit_deployment", %{"id" => id}, socket) do
+    case Config.get_deployment(id) do
+      {:ok, dep} ->
+        {:noreply, assign(socket, editing_deployment: dep, notice: nil)}
+
+      {:error, :not_found} ->
+        {:noreply,
+         socket |> assign(editing_deployment: nil, notice: "Deployment not found") |> reload()}
+    end
+  end
+
+  @impl true
+  def handle_event("cancel_edit_deployment", _params, socket) do
+    {:noreply, assign(socket, editing_deployment: nil)}
+  end
+
+  @impl true
+  def handle_event("delete_deployment", %{"id" => id}, socket) do
+    _ = Config.delete_deployment(id)
+
+    editing =
+      if socket.assigns.editing_deployment && socket.assigns.editing_deployment.id == id,
+        do: nil,
+        else: socket.assigns.editing_deployment
+
+    {:noreply,
+     socket
+     |> assign(editing_deployment: editing, notice: "Deployment deleted")
      |> reload()}
   end
 
@@ -63,42 +116,161 @@ defmodule WarnWeb.ModelsLive do
         <span class="muted">Strategy: <%= @router_settings.routing_strategy %> &middot; Retries: <%= @router_settings.num_retries %></span>
       </div>
 
+      <%= if @notice do %>
+        <div class="notice"><%= @notice %></div>
+      <% end %>
+
       <section class="card">
-        <h2>Deployments</h2>
-        <table>
-          <thead>
-            <tr>
-              <th>Model Alias</th>
-              <th>Provider</th>
-              <th>Upstream Model</th>
-              <th>Priority / Weight</th>
-              <th>EWMA Latency</th>
-              <th>Health</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            <%= for dep <- @deployments do %>
-              <tr>
-                <td class="mono"><%= dep.model_name %></td>
-                <td><%= dep.provider %></td>
-                <td class="mono"><%= dep.model %></td>
-                <td class="mono"><%= dep.priority %> / <%= dep.weight %></td>
-                <td class="mono"><%= Float.round(dep.latency_ms, 1) %>ms</td>
-                <td>
-                  <%= if dep.in_cooldown do %>
-                    <span class="pill pill-error">cooldown</span>
-                  <% else %>
-                    <span class="pill pill-ok">healthy</span>
-                  <% end %>
-                </td>
-                <td>
-                  <button phx-click="clear_cooldown" phx-value-id={dep.id} class="btn">Reset</button>
-                </td>
-              </tr>
+        <h2>
+          <%= if @editing_deployment,
+            do: "Edit Deployment (#{@editing_deployment.model_name})",
+            else: "New Deployment" %>
+        </h2>
+        <form
+          id={if @editing_deployment, do: "dep-form-#{@editing_deployment.id}", else: "dep-form-new"}
+          phx-submit="save_deployment"
+        >
+          <%= if @editing_deployment do %>
+            <input type="hidden" name="record_id" value={@editing_deployment.id} />
+          <% end %>
+          <div class="form-grid">
+            <div>
+              <label>Model Alias</label>
+              <input
+                name="model_name"
+                required
+                value={@editing_deployment && @editing_deployment.model_name}
+                placeholder="gpt-4o-mini"
+              />
+            </div>
+            <div>
+              <label>Provider</label>
+              <select name="provider">
+                <%= for provider <- ["openai", "anthropic", "vertex", "bedrock"] do %>
+                  <option
+                    value={provider}
+                    selected={@editing_deployment && to_string(@editing_deployment.provider) == provider}
+                  >
+                    <%= provider %>
+                  </option>
+                <% end %>
+              </select>
+            </div>
+            <div>
+              <label>Upstream Model</label>
+              <input
+                name="model"
+                required
+                value={@editing_deployment && @editing_deployment.model}
+                placeholder="gpt-4o-mini"
+              />
+            </div>
+            <div>
+              <label>Credential Name</label>
+              <input
+                name="credential_name"
+                list="credential-names"
+                value={@editing_deployment && Map.get(@editing_deployment, :credential_name)}
+                placeholder="openai-default"
+              />
+              <datalist id="credential-names">
+                <%= for cred <- @credentials do %>
+                  <option value={cred.name} />
+                <% end %>
+              </datalist>
+            </div>
+            <div>
+              <label>API Base</label>
+              <input
+                name="api_base"
+                value={@editing_deployment && Map.get(@editing_deployment, :api_base)}
+                placeholder="https://api.openai.com/v1"
+              />
+            </div>
+            <div>
+              <label>Priority</label>
+              <input
+                name="priority"
+                type="number"
+                value={(@editing_deployment && @editing_deployment.priority) || 0}
+              />
+            </div>
+            <div>
+              <label>Weight</label>
+              <input
+                name="weight"
+                type="number"
+                value={(@editing_deployment && @editing_deployment.weight) || 1}
+              />
+            </div>
+            <div>
+              <label>Region / Project ID</label>
+              <input
+                name="region"
+                value={@editing_deployment && Map.get(@editing_deployment, :region)}
+                placeholder="us-east-1"
+              />
+            </div>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">
+              <%= if @editing_deployment, do: "Save Deployment", else: "Add Deployment" %>
+            </button>
+            <%= if @editing_deployment do %>
+              <button type="button" phx-click="cancel_edit_deployment" class="btn">Cancel</button>
             <% end %>
-          </tbody>
-        </table>
+          </div>
+        </form>
+      </section>
+
+      <section class="card">
+        <h2>Deployments (<%= length(@deployments) %>)</h2>
+        <%= if @deployments == [] do %>
+          <p class="muted">No model deployments configured yet.</p>
+        <% else %>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Model Alias</th>
+                  <th>Provider</th>
+                  <th>Upstream Model</th>
+                  <th>Credential</th>
+                  <th>Priority / Weight</th>
+                  <th>EWMA Latency</th>
+                  <th>Health</th>
+                  <th class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                <%= for dep <- @deployments do %>
+                  <tr>
+                    <td class="mono"><%= dep.model_name %></td>
+                    <td><%= dep.provider %></td>
+                    <td class="mono"><%= dep.model %></td>
+                    <td class="mono"><%= Map.get(dep, :credential_name) || "—" %></td>
+                    <td class="mono"><%= dep.priority %> / <%= dep.weight %></td>
+                    <td class="mono"><%= Float.round(dep.latency_ms, 1) %>ms</td>
+                    <td>
+                      <%= if dep.in_cooldown do %>
+                        <span class="pill pill-error">cooldown</span>
+                      <% else %>
+                        <span class="pill pill-ok">healthy</span>
+                      <% end %>
+                    </td>
+                    <td class="col-actions">
+                      <div class="actions">
+                        <button phx-click="edit_deployment" phx-value-id={dep.id} class="btn btn-sm">Edit</button>
+                        <button phx-click="clear_cooldown" phx-value-id={dep.id} class="btn btn-sm">Reset</button>
+                        <button phx-click="delete_deployment" phx-value-id={dep.id} class="btn btn-sm btn-danger">Delete</button>
+                      </div>
+                    </td>
+                  </tr>
+                <% end %>
+              </tbody>
+            </table>
+          </div>
+        <% end %>
       </section>
 
       <section class="card">
@@ -112,7 +284,9 @@ defmodule WarnWeb.ModelsLive do
           </select>
           <label>Prompt</label>
           <textarea name="prompt" rows="3" required placeholder="Say hello"></textarea>
-          <button type="submit" class="btn btn-primary">Send Prompt</button>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">Send Prompt</button>
+          </div>
         </form>
         <%= if @playground_output do %>
           <div class="card" style="margin-top: 1rem;">
@@ -145,6 +319,7 @@ defmodule WarnWeb.ModelsLive do
     assign(socket,
       deployments: deployments,
       models: Config.list_models(),
+      credentials: Credentials.list_credentials(),
       router_settings: Config.router_settings()
     )
   end

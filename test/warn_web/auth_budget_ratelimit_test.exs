@@ -119,6 +119,55 @@ defmodule WarnWeb.AuthBudgetRateLimitTest do
       |> get("/v1/models")
 
     assert rejected.status == 401
+
+    upd_org =
+      build_conn()
+      |> put_req_header("authorization", "Bearer sk-master-secret")
+      |> post("/organization/update", %{"id" => org["id"], "name" => "Acme Updated"})
+
+    assert json_response(upd_org, 200)["name"] == "Acme Updated"
+
+    upd_team =
+      build_conn()
+      |> put_req_header("authorization", "Bearer sk-master-secret")
+      |> post("/team/update", %{"id" => team["id"], "name" => "Platform Updated"})
+
+    assert json_response(upd_team, 200)["name"] == "Platform Updated"
+
+    upd_user =
+      build_conn()
+      |> put_req_header("authorization", "Bearer sk-master-secret")
+      |> post("/user/update", %{"id" => user["id"], "role" => "admin"})
+
+    assert json_response(upd_user, 200)["role"] == "admin"
+
+    del_user =
+      build_conn()
+      |> put_req_header("authorization", "Bearer sk-master-secret")
+      |> post("/user/delete", %{"id" => user["id"]})
+
+    assert json_response(del_user, 200) == %{"deleted" => true}
+
+    del_team =
+      build_conn()
+      |> put_req_header("authorization", "Bearer sk-master-secret")
+      |> post("/team/delete", %{"id" => team["id"]})
+
+    assert json_response(del_team, 200) == %{"deleted" => true}
+
+    del_org =
+      build_conn()
+      |> put_req_header("authorization", "Bearer sk-master-secret")
+      |> post("/organization/delete", %{"id" => org["id"]})
+
+    assert json_response(del_org, 200) == %{"deleted" => true}
+
+    missing_org =
+      build_conn()
+      |> put_req_header("authorization", "Bearer sk-master-secret")
+      |> post("/organization/delete", %{"id" => org["id"]})
+
+    assert missing_org.status == 404
   end
 
   test "enforces allowed_models and expired virtual keys" do
