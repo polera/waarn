@@ -1,4 +1,4 @@
-FROM hexpm/elixir:1.18.3-erlang-27.3-debian-bookworm-20250317-slim AS builder
+FROM docker.io/hexpm/elixir:1.18.3-erlang-27.3-debian-bookworm-20250317-slim AS builder
 
 RUN apt-get update -y && \
     apt-get install -y --no-install-recommends build-essential git && \
@@ -22,7 +22,7 @@ COPY lib lib
 RUN mix compile && \
     mix release
 
-FROM debian:bookworm-20250317-slim AS runtime
+FROM docker.io/library/debian:bookworm-20250317-slim AS runtime
 
 RUN apt-get update -y && \
     apt-get install -y --no-install-recommends libstdc++6 openssl libncurses5 locales ca-certificates && \
