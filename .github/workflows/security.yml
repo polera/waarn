@@ -3,8 +3,14 @@ name: Security
 on:
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "README.md"
+      - "site/**"
   push:
     branches: [main]
+    paths-ignore:
+      - "README.md"
+      - "site/**"
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
