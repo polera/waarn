@@ -1,7 +1,7 @@
 defmodule Warn.Cluster do
   use GenServer
 
-  alias Warn.{Auth, Budget, Cache, Config}
+  alias Warn.{Auth, Budget, Cache, Config, Credentials}
   alias Warn.Router.DeploymentTracker
 
   @topic "warn:cluster"
@@ -87,6 +87,14 @@ defmodule Warn.Cluster do
 
   defp apply_event({:classifier_settings, settings}) do
     Config.apply_remote_classifier_settings(settings)
+  end
+
+  defp apply_event({:credential_upsert, record}) do
+    Credentials.apply_remote_upsert(record)
+  end
+
+  defp apply_event({:credential_delete, name}) do
+    Credentials.apply_remote_delete(name)
   end
 
   defp apply_event(_), do: :ok

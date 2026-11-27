@@ -65,7 +65,7 @@ defmodule WarnWeb.KeysLive do
         <form phx-submit="generate">
           <div class="form-grid">
             <div>
-              <label>Allowed Models (comma-separated, blank = all)</label>
+              <label>Allowed Models</label>
               <input name="allowed_models" placeholder="gpt-4o-mini, gemini-2.5-flash" />
             </div>
             <div>

@@ -3,7 +3,7 @@ defmodule Warn.Classifier.Jev do
   @default_model "jev-latest"
 
   def classify(state, route, settings) do
-    api_key = settings[:api_key] || System.get_env("TYPESAFE_API_KEY")
+    api_key = Warn.Credentials.resolve_classifier_api_key(settings)
 
     if is_nil(api_key) or api_key == "" do
       {:error, {:config_error, "missing TYPESAFE_API_KEY for jev classifier"}}

@@ -43,10 +43,10 @@ services:
       VALKEY_URL: redis://valkey:6379/0
       WARN_CONFIG_PATH: /app/warn.yaml
       WARN_MASTER_KEY: ${WARN_MASTER_KEY:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}
+      WARN_ENCRYPTION_KEY: ${WARN_ENCRYPTION_KEY:-warn_local_dev_encryption_key}
       VERTEX_PROJECT_ID: ${VERTEX_PROJECT_ID:-}
       VERTEX_LOCATION: ${VERTEX_LOCATION:-us-central1}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
     ports:
       - "4000:4000"
       - "4001:4001"
@@ -73,10 +73,10 @@ services:
       VALKEY_URL: redis://valkey:6379/0
       WARN_CONFIG_PATH: /app/warn.yaml
       WARN_MASTER_KEY: ${WARN_MASTER_KEY:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}
+      WARN_ENCRYPTION_KEY: ${WARN_ENCRYPTION_KEY:-warn_local_dev_encryption_key}
       VERTEX_PROJECT_ID: ${VERTEX_PROJECT_ID:-}
       VERTEX_LOCATION: ${VERTEX_LOCATION:-us-central1}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
     ports:
       - "4010:4000"
       - "4011:4001"

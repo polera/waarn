@@ -175,8 +175,9 @@ defmodule Warn.Router do
   end
 
   defp run_with_retries(mod, deployment, endpoint, settings, attempts_left, opts, fun) do
+    resolved_deployment = Warn.Credentials.attach_to_deployment(deployment)
     start_time = System.monotonic_time()
-    result = fun.(mod, deployment)
+    result = fun.(mod, resolved_deployment)
     duration = System.monotonic_time() - start_time
     latency_ms = System.convert_time_unit(duration, :native, :millisecond)
 

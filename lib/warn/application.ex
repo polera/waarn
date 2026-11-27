@@ -10,6 +10,7 @@ defmodule Warn.Application do
         Warn.Telemetry,
         Warn.Router.DeploymentTracker,
         Warn.Auth,
+        Warn.Credentials,
         Warn.RateLimit,
         Warn.Cache,
         Warn.SpendLogger,
@@ -54,6 +55,7 @@ defmodule Warn.Application do
          fn ->
            Ecto.Migrator.run(Warn.Repo, :up, all: true)
            Warn.Auth.hydrate_from_repo()
+           Warn.Credentials.hydrate_from_repo()
            Warn.SpendLogger.hydrate_from_repo()
          end}
       ]

@@ -53,5 +53,9 @@ defmodule WarnWeb.Router do
 
     get "/spend/logs", AdminController, :spend_logs
     get "/spend/summary", AdminController, :spend_summary
+
+    post "/credentials/set", AdminController, :set_credential
+    get "/credentials/list", AdminController, :list_credentials
+    post "/credentials/delete", AdminController, :delete_credential
   end
 end

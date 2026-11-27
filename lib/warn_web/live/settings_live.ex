@@ -1,7 +1,7 @@
 defmodule WarnWeb.SettingsLive do
   use Phoenix.LiveView
 
-  alias Warn.{Cache, Config}
+  alias Warn.{Cache, Config, Credentials}
 
   @impl true
   def mount(_params, _session, socket) do
@@ -70,6 +70,32 @@ defmodule WarnWeb.SettingsLive do
   end
 
   @impl true
+  def handle_event("save_credential", params, socket) do
+    name = String.trim(params["name"] || "")
+    provider = String.trim(params["provider"] || "openai")
+
+    if name != "" do
+      secrets = %{
+        "api_key" => params["api_key"],
+        "aws_access_key_id" => params["aws_access_key_id"],
+        "aws_secret_access_key" => params["aws_secret_access_key"],
+        "credentials_file" => params["credentials_file"]
+      }
+
+      {:ok, _} = Credentials.put_credential(name, provider, secrets)
+      {:noreply, socket |> assign(notice: "Credential #{name} saved") |> reload()}
+    else
+      {:noreply, assign(socket, notice: "Credential name is required")}
+    end
+  end
+
+  @impl true
+  def handle_event("delete_credential", %{"name" => name}, socket) do
+    :ok = Credentials.delete_credential(name)
+    {:noreply, socket |> assign(notice: "Credential #{name} deleted") |> reload()}
+  end
+
+  @impl true
   def render(assigns) do
     ~H"""
     <div class="page">
@@ -103,9 +129,9 @@ defmodule WarnWeb.SettingsLive do
         <section class="card">
           <h2>Guardrails</h2>
           <form phx-submit="save_guardrails">
-            <label>Max Tokens Ceiling (blank = disabled)</label>
+            <label>Max Tokens Ceiling</label>
             <input name="max_tokens_limit" type="number" value={@max_tokens_limit} placeholder="4096" />
-            <label>PII Redaction (email, SSN, credit card)</label>
+            <label>PII Redaction</label>
             <select name="pii_enabled">
               <option value="true" selected={@pii_enabled}>Enabled</option>
               <option value="false" selected={!@pii_enabled}>Disabled</option>
@@ -130,6 +156,70 @@ defmodule WarnWeb.SettingsLive do
           </form>
         </section>
       </div>
+
+      <section class="card">
+        <h2>Provider Credentials</h2>
+        <form phx-submit="save_credential">
+          <div class="form-grid">
+            <div>
+              <label>Name</label>
+              <input name="name" required placeholder="openai-default" />
+            </div>
+            <div>
+              <label>Provider</label>
+              <select name="provider">
+                <option value="openai">openai</option>
+                <option value="vertex">vertex</option>
+                <option value="anthropic">anthropic</option>
+                <option value="bedrock">bedrock</option>
+                <option value="jev">jev</option>
+              </select>
+            </div>
+            <div>
+              <label>API Key</label>
+              <input name="api_key" type="password" placeholder="sk-..." />
+            </div>
+            <div>
+              <label>AWS Access Key ID</label>
+              <input name="aws_access_key_id" placeholder="AKIA..." />
+            </div>
+            <div>
+              <label>AWS Secret Access Key</label>
+              <input name="aws_secret_access_key" type="password" />
+            </div>
+            <div>
+              <label>GCP Credentials Path</label>
+              <input name="credentials_file" placeholder="/secrets/gcp.json" />
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary">Save Credential</button>
+        </form>
+
+        <%= if @credentials != [] do %>
+          <table style="margin-top: 1rem;">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Provider</th>
+                <th>Preview</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              <%= for cred <- @credentials do %>
+                <tr>
+                  <td class="mono"><%= cred.name %></td>
+                  <td><%= cred.provider %></td>
+                  <td class="mono"><%= cred.key_preview %></td>
+                  <td>
+                    <button phx-click="delete_credential" phx-value-name={cred.name} class="btn">Delete</button>
+                  </td>
+                </tr>
+              <% end %>
+            </tbody>
+          </table>
+        <% end %>
+      </section>
     </div>
     """
   end
@@ -148,6 +238,7 @@ defmodule WarnWeb.SettingsLive do
     assign(socket,
       cache: Config.cache_settings(),
       classifier: Config.classifier_settings(),
+      credentials: Credentials.list_credentials(),
       max_tokens_limit: max_tokens_limit,
       pii_enabled: pii_enabled
     )

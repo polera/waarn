@@ -2,7 +2,7 @@ defmodule WarnWeb.AdminController do
   use Phoenix.Controller, formats: [:json]
   use OpenApiSpex.ControllerSpecs
 
-  alias Warn.{Auth, Budget, SpendLogger}
+  alias Warn.{Auth, Budget, Credentials, SpendLogger}
 
   operation(:generate_key,
     summary: "Generate a virtual API key",
@@ -153,6 +153,50 @@ defmodule WarnWeb.AdminController do
 
   def spend_summary(conn, _params) do
     json(conn, SpendLogger.summary())
+  end
+
+  operation(:set_credential,
+    summary: "Create or update encrypted provider credentials",
+    responses: [
+      ok: {"Credential summary", "application/json", %OpenApiSpex.Schema{type: :object}}
+    ]
+  )
+
+  def set_credential(conn, %{"name" => name, "provider" => provider} = params)
+      when is_binary(name) and name != "" do
+    secrets = Map.get(params, "secrets") || Map.drop(params, ["name", "provider"])
+    {:ok, summary} = Credentials.put_credential(name, provider, secrets)
+    json(conn, serialize_record(summary))
+  end
+
+  def set_credential(conn, _params) do
+    conn
+    |> put_status(400)
+    |> json(%{
+      error: %{message: "name and provider are required", type: "invalid_request_error"}
+    })
+  end
+
+  operation(:list_credentials,
+    summary: "List stored provider credentials",
+    responses: [
+      ok: {"Credentials list", "application/json", %OpenApiSpex.Schema{type: :object}}
+    ]
+  )
+
+  def list_credentials(conn, _params) do
+    creds = Enum.map(Credentials.list_credentials(), &serialize_record/1)
+    json(conn, %{data: creds})
+  end
+
+  operation(:delete_credential,
+    summary: "Delete stored provider credentials",
+    responses: [ok: {"Deleted", "application/json", %OpenApiSpex.Schema{type: :object}}]
+  )
+
+  def delete_credential(conn, %{"name" => name}) when is_binary(name) do
+    :ok = Credentials.delete_credential(name)
+    json(conn, %{deleted: true})
   end
 
   defp serialize_record(map) when is_map(map) do

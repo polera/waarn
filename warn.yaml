@@ -4,7 +4,7 @@ model_list:
       provider: openai
       model: gpt-4o-mini
       api_base: https://api.openai.com/v1
-      api_key: ${OPENAI_API_KEY}
+      credential_name: openai-default
 
   - model_name: gemini-2.5-flash
     params:
@@ -12,21 +12,20 @@ model_list:
       model: gemini-2.5-flash
       project_id: ${VERTEX_PROJECT_ID}
       location: ${VERTEX_LOCATION}
-      credentials_file: ${GOOGLE_APPLICATION_CREDENTIALS}
+      credential_name: vertex-default
 
   - model_name: claude-sonnet
     params:
       provider: anthropic
       model: claude-sonnet-4-20250514
-      api_key: ${ANTHROPIC_API_KEY}
+      credential_name: anthropic-default
 
   - model_name: bedrock-claude
     params:
       provider: bedrock
       model: anthropic.claude-3-5-sonnet-20241022-v2:0
       region: ${AWS_REGION}
-      aws_access_key_id: ${AWS_ACCESS_KEY_ID}
-      aws_secret_access_key: ${AWS_SECRET_ACCESS_KEY}
+      credential_name: bedrock-default
 
 router_settings:
   routing_strategy: round_robin
@@ -46,7 +45,7 @@ classifier_settings:
   provider: jev
   model: jev-latest
   api_base: https://api.typesafe.ai
-  api_key: ${TYPESAFE_API_KEY}
+  credential_name: jev-default
   timeout_ms: 750
   cache_ttl_seconds: 60
   routes:
