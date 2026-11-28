@@ -190,8 +190,13 @@ defmodule Warn.SpendLoggerTest do
       api_key_id: key_id,
       user_id: alice.id,
       model_name: "gemini4-neon",
+      agent_harness: "Claude Code",
+      agent_version: "2.1.0",
       inserted_at: ts
     })
+
+    assert :ok = SpendLogger.flush_now()
+    assert :ok = SpendLogger.reset()
 
     result = SpendLogger.query(user_id: alice.id, from: DateTime.add(ts, -60, :second))
     assert result.total_count == 1
@@ -199,6 +204,8 @@ defmodule Warn.SpendLoggerTest do
     assert %DateTime{} = entry.inserted_at
     assert entry.user_id == alice.id
     assert entry.api_key_id == key_id
+    assert entry.agent_harness == "Claude Code"
+    assert entry.agent_version == "2.1.0"
     assert SpendFilters.format_timestamp(entry.inserted_at) == "2026-11-27 05:10:00"
 
     Auth.reset()

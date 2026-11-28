@@ -36,10 +36,7 @@ defmodule WarnWeb.ChatController do
         end
       end
 
-      opts = [
-        principal: conn.assigns[:warn_principal],
-        request_id: List.first(get_resp_header(conn, "x-request-id"))
-      ]
+      opts = WarnWeb.ProxyRequest.opts(conn)
 
       case Warn.Router.chat_completion_stream(params, %{conn: conn, usage: %{}}, on_chunk, opts) do
         {:ok, %{conn: final_conn}} ->
@@ -62,11 +59,7 @@ defmodule WarnWeb.ChatController do
   end
 
   def create(conn, params) do
-    opts =
-      [
-        principal: conn.assigns[:warn_principal],
-        request_id: List.first(get_resp_header(conn, "x-request-id"))
-      ] ++ cache_opts(conn)
+    opts = WarnWeb.ProxyRequest.opts(conn) ++ cache_opts(conn)
 
     case Warn.Router.chat_completion(params, opts) do
       {:ok, response} ->

@@ -64,6 +64,8 @@ defmodule WarnWeb.AdminUITest do
     SpendLogger.log(%{
       id: Ecto.UUID.generate(),
       request_id: "req-live-1",
+      agent_harness: "OpenCode",
+      agent_version: "1.2.3",
       api_key_id: nil,
       team_id: nil,
       user_id: nil,
@@ -82,6 +84,12 @@ defmodule WarnWeb.AdminUITest do
     assert updated =~ "gemini-2.5-flash"
     assert updated =~ "vertex"
     assert updated =~ "42ms"
+    assert has_element?(view, "th", "Agent Harness")
+    assert has_element?(view, "td", "OpenCode 1.2.3")
+
+    {:ok, usage, _html} = live(conn, "/usage")
+    assert has_element?(usage, "th", "Agent Harness")
+    assert has_element?(usage, "td", "OpenCode 1.2.3")
   end
 
   test "redirects to /login when master key is configured and authenticates via session", %{

@@ -18,10 +18,7 @@ defmodule WarnWeb.MessagesController do
   def create(conn, params) do
     chat_params = to_chat_params(params)
 
-    opts = [
-      principal: conn.assigns[:warn_principal],
-      request_id: List.first(get_resp_header(conn, "x-request-id"))
-    ]
+    opts = WarnWeb.ProxyRequest.opts(conn)
 
     case Warn.Router.chat_completion(chat_params, opts) do
       {:ok, chat_resp} ->

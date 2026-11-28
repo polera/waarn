@@ -155,6 +155,13 @@ defmodule WarnWeb.SpendFilters do
     end
   end
 
+  def format_agent_harness(%{agent_harness: harness, agent_version: version})
+      when is_binary(harness) and is_binary(version),
+      do: "#{harness} #{version}"
+
+  def format_agent_harness(%{agent_harness: harness}) when is_binary(harness), do: harness
+  def format_agent_harness(_), do: "—"
+
   def format_timestamp(%DateTime{} = dt) do
     Calendar.strftime(dt, "%Y-%m-%d %H:%M:%S")
   end

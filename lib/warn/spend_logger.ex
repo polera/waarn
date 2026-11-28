@@ -21,6 +21,7 @@ defmodule Warn.SpendLogger do
   end
 
   def log(entry) when is_map(entry) do
+    entry = Map.merge(%{agent_harness: nil, agent_version: nil}, entry)
     seq = System.unique_integer([:monotonic, :positive])
     :ets.insert(@table, {seq, entry})
     Phoenix.PubSub.broadcast(Warn.PubSub, "warn:spend", {:spend_logged, entry})

@@ -17,10 +17,7 @@ defmodule WarnWeb.EmbeddingsController do
   )
 
   def create(conn, params) do
-    opts = [
-      principal: conn.assigns[:warn_principal],
-      request_id: List.first(get_resp_header(conn, "x-request-id"))
-    ]
+    opts = WarnWeb.ProxyRequest.opts(conn)
 
     case Warn.Router.embeddings(params, opts) do
       {:ok, response} ->

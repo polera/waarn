@@ -155,6 +155,8 @@ defmodule Warn.Classifier do
       Warn.Budget.record_request(
         principal: Keyword.get(opts, :principal),
         request_id: Keyword.get(opts, :request_id),
+        agent_harness: Keyword.get(opts, :agent_harness),
+        agent_version: Keyword.get(opts, :agent_version),
         model_name: "jev",
         provider_model: decision[:model] || "jev",
         provider: :jev,

@@ -138,7 +138,9 @@ defmodule WarnWeb.GatewayTest do
     end)
 
     resp_conn =
-      post(conn, "/v1/chat/completions", %{
+      conn
+      |> put_req_header("user-agent", "opencode/latest/2.2.7/cli")
+      |> post("/v1/chat/completions", %{
         "model" => "gpt-alias",
         "stream" => true,
         "messages" => [%{"role" => "user", "content" => "stream please"}]
@@ -149,6 +151,9 @@ defmodule WarnWeb.GatewayTest do
     assert resp_conn.resp_body =~ "\"model\":\"gpt-alias\""
     assert resp_conn.resp_body =~ "\"content\":\"streamed\""
     assert resp_conn.resp_body =~ "data: [DONE]"
+
+    assert [%{agent_harness: "OpenCode", agent_version: "2.2.7"}] =
+             Warn.SpendLogger.list_recent(1)
   end
 
   test "POST /v1/responses translates OpenAI Responses API through router", %{

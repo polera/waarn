@@ -88,6 +88,8 @@ defmodule Warn.Budget do
       user_id: if(is_map(principal), do: principal[:user_id]),
       model_name: model_name,
       provider: provider,
+      agent_harness: opts[:agent_harness],
+      agent_version: opts[:agent_version],
       prompt_tokens: prompt_tokens,
       completion_tokens: completion_tokens,
       total_tokens: total_tokens,

@@ -125,6 +125,7 @@ defmodule WarnWeb.DashboardLive do
                   <th>User</th>
                   <th>Model</th>
                   <th>Provider</th>
+                  <th title="Agent harness and version reported by the request's User-Agent">Agent Harness</th>
                   <th>Tokens</th>
                   <th>Latency</th>
                   <th>Spend</th>
@@ -138,6 +139,7 @@ defmodule WarnWeb.DashboardLive do
                     <td class="mono"><%= SpendFilters.format_log_user(log, @user_map, @key_map) %></td>
                     <td class="mono"><%= log.model_name %></td>
                     <td><%= log.provider %></td>
+                    <td><%= SpendFilters.format_agent_harness(log) %></td>
                     <td class="mono"><%= log.total_tokens %></td>
                     <td class="mono"><%= log.latency_ms %>ms</td>
                     <td class="mono">$<%= :erlang.float_to_binary(log.spend_usd * 1.0, decimals: 6) %></td>

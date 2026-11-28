@@ -23,7 +23,7 @@ defmodule WarnWeb.MediaController do
   )
 
   def image_generation(conn, params) do
-    handle_json(conn, Warn.Router.image_generation(params, request_opts(conn)))
+    handle_json(conn, Warn.Router.image_generation(params, WarnWeb.ProxyRequest.opts(conn)))
   end
 
   operation(:audio_speech,
@@ -36,7 +36,7 @@ defmodule WarnWeb.MediaController do
   )
 
   def audio_speech(conn, params) do
-    case Warn.Router.audio_speech(params, request_opts(conn)) do
+    case Warn.Router.audio_speech(params, WarnWeb.ProxyRequest.opts(conn)) do
       {:ok, binary, content_type} ->
         conn
         |> put_resp_content_type(Security.sanitize_audio_content_type(content_type))
@@ -56,7 +56,7 @@ defmodule WarnWeb.MediaController do
   )
 
   def audio_transcription(conn, params) do
-    handle_json(conn, Warn.Router.audio_transcription(params, request_opts(conn)))
+    handle_json(conn, Warn.Router.audio_transcription(params, WarnWeb.ProxyRequest.opts(conn)))
   end
 
   operation(:rerank,
@@ -69,7 +69,7 @@ defmodule WarnWeb.MediaController do
   )
 
   def rerank(conn, params) do
-    handle_json(conn, Warn.Router.rerank(params, request_opts(conn)))
+    handle_json(conn, Warn.Router.rerank(params, WarnWeb.ProxyRequest.opts(conn)))
   end
 
   defp handle_json(conn, {:ok, resp}), do: json(conn, resp)
@@ -113,12 +113,5 @@ defmodule WarnWeb.MediaController do
     conn
     |> put_status(502)
     |> json(%{error: %{message: "upstream provider request failed", type: "gateway_error"}})
-  end
-
-  defp request_opts(conn) do
-    [
-      principal: conn.assigns[:warn_principal],
-      request_id: List.first(get_resp_header(conn, "x-request-id"))
-    ]
   end
 end
