@@ -4,7 +4,7 @@ defmodule WarnWeb.SpendFilters do
   alias Warn.Auth
 
   @default_range "7d"
-  @valid_ranges ~w(all 24h 7d 30d custom)
+  @valid_ranges ~w(all 24h 7d 30d mtd custom)
   @default_per_page 25
   @per_page_options [25, 50, 100]
 
@@ -207,6 +207,7 @@ defmodule WarnWeb.SpendFilters do
             <option value="24h" selected={@filters.range == "24h"}>Last 24 hours</option>
             <option value="7d" selected={@filters.range == "7d"}>Last 7 days</option>
             <option value="30d" selected={@filters.range == "30d"}>Last 30 days</option>
+            <option value="mtd" selected={@filters.range == "mtd"}>MTD (Month to date)</option>
             <option value="all" selected={@filters.range == "all"}>All time</option>
             <option value="custom" selected={@filters.range == "custom"}>Custom</option>
           </select>
@@ -299,6 +300,11 @@ defmodule WarnWeb.SpendFilters do
   defp resolve_range("24h", _from, _to, now), do: {DateTime.add(now, -24 * 3600, :second), nil}
   defp resolve_range("7d", _from, _to, now), do: {DateTime.add(now, -7 * 86_400, :second), nil}
   defp resolve_range("30d", _from, _to, now), do: {DateTime.add(now, -30 * 86_400, :second), nil}
+
+  defp resolve_range("mtd", _from, _to, now) do
+    start = now |> DateTime.to_date() |> Date.beginning_of_month()
+    {DateTime.new!(start, ~T[00:00:00.000000], "Etc/UTC"), now}
+  end
 
   defp resolve_range("custom", from_str, to_str, _now) do
     from_dt =

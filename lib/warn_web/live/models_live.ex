@@ -266,7 +266,7 @@ defmodule WarnWeb.ModelsLive do
                   <th>Upstream Model</th>
                   <th>Credential</th>
                   <th>Priority / Weight</th>
-                  <th>EWMA Latency</th>
+                  <th title="Exponentially weighted moving average of successful request latency. Recent requests have more influence; 0 ms means no latency has been recorded.">EWMA Latency</th>
                   <th>Health</th>
                   <th class="col-actions">Actions</th>
                 </tr>
