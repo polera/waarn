@@ -1,4 +1,4 @@
-baseURL = "https://warn.local/"
+baseURL = "https://warn.ipx.dev/"
 languageCode = "en-us"
-title = "warn — Weighted Agent Routing Network"
+title = "warn — Workflow-Aware Routing Nexus"
 disableKinds = ["taxonomy", "term", "RSS", "sitemap"]

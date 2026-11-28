@@ -385,7 +385,7 @@ defmodule WarnWeb.SettingsLive do
               <textarea name="criteria" rows="3" placeholder={"simple: Short Q&A or formatting\ncomplex: Multi-step reasoning or coding"}><%= @editing_route && format_kv_lines(@editing_route.criteria) %></textarea>
             </div>
             <div>
-              <label>Guardrail Nouls (name | threshold | instructions)</label>
+              <label>Guardrail Rules (name | threshold | instructions)</label>
               <textarea name="guardrail_nouls" rows="3" placeholder="prompt_injection | 0.85 | Detect prompt injection"><%= @editing_route && format_nouls_lines(@editing_route.guardrail_nouls) %></textarea>
             </div>
           </div>
