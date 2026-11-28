@@ -546,31 +546,77 @@ defmodule Warn.Config do
     end
   end
 
-  def load_file(path) when is_binary(path) do
-    if File.exists?(path) do
-      case YamlElixir.read_from_file(path) do
-        {:ok, doc} when is_map(doc) ->
-          models =
-            doc
-            |> Map.get("model_list", [])
-            |> Enum.with_index()
-            |> Enum.map(&normalize_entry/1)
-            |> group_models()
+  def configure_logging do
+    case System.get_env("WARN_LOG_LEVEL") do
+      level when level not in [nil, ""] ->
+        configure_log_level(level, "WARN_LOG_LEVEL")
 
-          router_settings = normalize_router_settings(Map.get(doc, "router_settings"))
-          cache_settings = normalize_cache_settings(Map.get(doc, "cache_settings"))
-          guardrails = normalize_guardrails(Map.get(doc, "guardrails"))
-          classifier_settings = normalize_classifier_settings(Map.get(doc, "classifier_settings"))
-          {models, router_settings, cache_settings, guardrails, classifier_settings}
+      _ ->
+        case Application.get_env(:warn, :config_path)
+             |> read_document()
+             |> Map.fetch("log_level") do
+          {:ok, level} ->
+            configure_log_level(interpolate(level), "log_level in warn configuration")
 
-        _ ->
-          {%{}, @default_router_settings, @default_cache_settings, [],
-           @default_classifier_settings}
-      end
-    else
-      {%{}, @default_router_settings, @default_cache_settings, [], @default_classifier_settings}
+          :error ->
+            :ok
+        end
     end
   end
+
+  defp configure_log_level(level, source) when is_binary(level) do
+    levels = %{
+      "all" => :all,
+      "debug" => :debug,
+      "info" => :info,
+      "notice" => :notice,
+      "warning" => :warning,
+      "warn" => :warning,
+      "error" => :error,
+      "critical" => :critical,
+      "alert" => :alert,
+      "emergency" => :emergency,
+      "none" => :none
+    }
+
+    case Map.fetch(levels, level |> String.trim() |> String.downcase()) do
+      {:ok, parsed} -> Logger.configure(level: parsed)
+      :error -> invalid_log_level(level, source)
+    end
+  end
+
+  defp configure_log_level(level, source), do: invalid_log_level(level, source)
+
+  defp invalid_log_level(level, source) do
+    raise ArgumentError,
+          "invalid #{source}: #{inspect(level)}; expected all, debug, info, notice, warning, error, critical, alert, emergency, or none"
+  end
+
+  def load_file(path) when is_binary(path) do
+    doc = read_document(path)
+
+    models =
+      doc
+      |> Map.get("model_list", [])
+      |> Enum.with_index()
+      |> Enum.map(&normalize_entry/1)
+      |> group_models()
+
+    router_settings = normalize_router_settings(Map.get(doc, "router_settings"))
+    cache_settings = normalize_cache_settings(Map.get(doc, "cache_settings"))
+    guardrails = normalize_guardrails(Map.get(doc, "guardrails"))
+    classifier_settings = normalize_classifier_settings(Map.get(doc, "classifier_settings"))
+    {models, router_settings, cache_settings, guardrails, classifier_settings}
+  end
+
+  defp read_document(path) when is_binary(path) do
+    case YamlElixir.read_from_file(path) do
+      {:ok, doc} when is_map(doc) -> doc
+      _ -> %{}
+    end
+  end
+
+  defp read_document(_), do: %{}
 
   defp normalize_classifier_settings(nil), do: @default_classifier_settings
 

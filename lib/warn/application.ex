@@ -3,6 +3,8 @@ defmodule Warn.Application do
 
   @impl true
   def start(_type, _args) do
+    Warn.Config.configure_logging()
+
     children =
       [
         {Finch, name: Warn.Finch},

@@ -39,6 +39,7 @@ services:
       DATABASE_URL: ecto://${POSTGRES_USER:-warn}:${POSTGRES_PASSWORD:-warn}@postgres:5432/${POSTGRES_DB:-warn}
       VALKEY_URL: redis://:${VALKEY_PASSWORD:-warn_local_dev_valkey}@valkey:6379/0
       WARN_CONFIG_PATH: /app/warn.yaml
+      WARN_LOG_LEVEL: ${WARN_LOG_LEVEL:-}
       WARN_ALLOW_INSECURE_DEV: ${WARN_ALLOW_INSECURE_DEV:-true}
       WARN_ALLOWED_ORIGINS: ${WARN_ALLOWED_ORIGINS:-//localhost:4001,//127.0.0.1:4001}
       WARN_MASTER_KEY: ${WARN_MASTER_KEY:-}
@@ -71,6 +72,7 @@ services:
       DATABASE_URL: ecto://${POSTGRES_USER:-warn}:${POSTGRES_PASSWORD:-warn}@postgres:5432/${POSTGRES_DB:-warn}
       VALKEY_URL: redis://:${VALKEY_PASSWORD:-warn_local_dev_valkey}@valkey:6379/0
       WARN_CONFIG_PATH: /app/warn.yaml
+      WARN_LOG_LEVEL: ${WARN_LOG_LEVEL:-}
       WARN_ALLOW_INSECURE_DEV: ${WARN_ALLOW_INSECURE_DEV:-true}
       WARN_ALLOWED_ORIGINS: ${WARN_ALLOWED_ORIGINS:-//localhost:4011,//127.0.0.1:4011}
       WARN_MASTER_KEY: ${WARN_MASTER_KEY:-}
