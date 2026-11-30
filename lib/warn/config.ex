@@ -10,6 +10,7 @@ defmodule Warn.Config do
   @yaml_ids_key {__MODULE__, :yaml_deployment_ids}
   @router_key {__MODULE__, :router_settings}
   @cache_key {__MODULE__, :cache_settings}
+  @deployed_key {__MODULE__, :deployed}
   @guardrails_key {__MODULE__, :guardrails}
   @classifier_key {__MODULE__, :classifier_settings}
 
@@ -63,6 +64,14 @@ defmodule Warn.Config do
       |> Map.values()
       |> List.flatten()
       |> MapSet.new(& &1.id)
+
+    :persistent_term.put(@deployed_key, %{
+      models: models,
+      router: router_settings,
+      cache: cache_settings,
+      guardrails: guardrails,
+      classifier: classifier_settings
+    })
 
     :persistent_term.put(@models_key, models)
     :persistent_term.put(@yaml_ids_key, yaml_ids)
@@ -239,31 +248,12 @@ defmodule Warn.Config do
   end
 
   defp hydrate_routing_settings do
-    case RoutingSettings.list_routing_settings([]) do
-      {:ok, rows} ->
-        Enum.each(rows, fn
-          %{name: "router", settings: settings} ->
-            apply_remote_router_settings(normalize_router_settings(settings))
-
-          %{name: "classifier", settings: settings} ->
-            current = classifier_settings()
-
-            overrides =
-              for field <- @classifier_override_fields,
-                  {:ok, value} <- [Map.fetch(settings, Atom.to_string(field))],
-                  into: %{},
-                  do: {field, value}
-
-            overrides =
-              Map.update(overrides, :routes, current.routes, fn routes ->
-                normalize_classifier_routes(routes, &Function.identity/1)
-              end)
-
-            apply_remote_classifier_settings(Map.merge(current, overrides))
-
-          _ ->
-            :ok
-        end)
+    case state_snapshot(:settings) do
+      {:ok, settings} ->
+        apply_remote_router_settings(settings.router)
+        apply_remote_classifier_settings(settings.classifier)
+        apply_remote_cache_settings(settings.cache)
+        apply_remote_guardrails(settings.guardrails)
 
       {:error, _reason} ->
         Logger.error("Could not load routing settings from Postgres")
@@ -271,31 +261,74 @@ defmodule Warn.Config do
     end
   end
 
-  def merge_repo_deployments(rows) when is_list(rows) do
-    base_by_id =
-      list_all_deployments()
-      |> Map.new(&{&1.id, &1})
+  def state_snapshot(:settings) do
+    with {:ok, rows} <- RoutingSettings.list_routing_settings([]) do
+      base = :persistent_term.get(@deployed_key) |> Map.delete(:models)
+      {:ok, Enum.reduce(rows, base, &apply_settings_row/2)}
+    end
+  end
 
-    merged =
-      Enum.reduce(rows, base_by_id, fn row, acc ->
-        case load_uuid(Map.get(row, :id)) do
-          {:ok, id} ->
-            if Map.get(row, :enabled, true) do
-              Map.put(acc, id, row_to_deployment(id, row))
-            else
-              Map.delete(acc, id)
-            end
+  def state_snapshot(:deployments) do
+    with {:ok, rows} <- Warn.Queries.Deployments.list_all_deployments([]) do
+      {:ok, merge_deployments(:persistent_term.get(@deployed_key).models, rows)}
+    end
+  end
 
-          :error ->
-            acc
-        end
+  defp apply_settings_row(%{name: "router", settings: settings}, base),
+    do: %{base | router: normalize_router_settings(settings)}
+
+  defp apply_settings_row(%{name: "cache", settings: settings}, base),
+    do: %{base | cache: normalize_cache_settings(settings)}
+
+  defp apply_settings_row(%{name: "guardrails", settings: %{"rules" => rules}}, base),
+    do: %{base | guardrails: normalize_guardrails(rules)}
+
+  defp apply_settings_row(%{name: "classifier", settings: settings}, base) do
+    overrides =
+      for field <- @classifier_override_fields,
+          {:ok, value} <- [Map.fetch(settings, Atom.to_string(field))],
+          into: %{},
+          do: {field, value}
+
+    overrides =
+      Map.update(overrides, :routes, base.classifier.routes, fn routes ->
+        normalize_classifier_routes(routes, &Function.identity/1)
       end)
-      |> Map.values()
-      |> Enum.sort_by(&{&1.priority, -&1.weight, &1.model_name, &1.id})
-      |> group_models()
 
+    %{base | classifier: Map.merge(base.classifier, overrides)}
+  end
+
+  defp apply_settings_row(_, base), do: base
+
+  def merge_repo_deployments(rows) when is_list(rows) do
+    merged = merge_deployments(:persistent_term.get(@deployed_key).models, rows)
     :persistent_term.put(@models_key, merged)
     :ok
+  end
+
+  defp merge_deployments(models, rows) do
+    base_by_id =
+      models
+      |> Map.values()
+      |> List.flatten()
+      |> Map.new(&{&1.id, &1})
+
+    Enum.reduce(rows, base_by_id, fn row, acc ->
+      case load_uuid(Map.get(row, :id)) do
+        {:ok, id} ->
+          if Map.get(row, :enabled, true) do
+            Map.put(acc, id, row_to_deployment(id, row))
+          else
+            Map.delete(acc, id)
+          end
+
+        :error ->
+          acc
+      end
+    end)
+    |> Map.values()
+    |> Enum.sort_by(&{&1.priority, -&1.weight, &1.model_name, &1.id})
+    |> group_models()
   end
 
   def put_router_settings(settings) when is_map(settings) do
@@ -355,13 +388,15 @@ defmodule Warn.Config do
   end
 
   def router_settings do
-    :persistent_term.get(@router_key, @default_router_settings)
+    settings_value(:router, @router_key, @default_router_settings)
   end
 
   def put_cache_settings(settings) when is_map(settings) do
-    apply_remote_cache_settings(settings)
-    Warn.Cluster.broadcast({:cache_settings, settings})
-    :ok
+    with :ok <- persist_routing_settings("cache", Map.merge(@default_cache_settings, settings)) do
+      apply_remote_cache_settings(settings)
+      Warn.Cluster.broadcast({:cache_settings, settings})
+      :ok
+    end
   end
 
   def apply_remote_cache_settings(settings) when is_map(settings) do
@@ -371,13 +406,15 @@ defmodule Warn.Config do
   end
 
   def cache_settings do
-    :persistent_term.get(@cache_key, @default_cache_settings)
+    settings_value(:cache, @cache_key, @default_cache_settings)
   end
 
   def put_guardrails(guardrails) when is_list(guardrails) do
-    apply_remote_guardrails(guardrails)
-    Warn.Cluster.broadcast({:guardrails, guardrails})
-    :ok
+    with :ok <- persist_routing_settings("guardrails", %{rules: guardrails}) do
+      apply_remote_guardrails(guardrails)
+      Warn.Cluster.broadcast({:guardrails, guardrails})
+      :ok
+    end
   end
 
   def apply_remote_guardrails(guardrails) when is_list(guardrails) do
@@ -386,7 +423,7 @@ defmodule Warn.Config do
   end
 
   def guardrails do
-    :persistent_term.get(@guardrails_key, [])
+    settings_value(:guardrails, @guardrails_key, [])
   end
 
   def put_classifier_settings(settings) when is_map(settings) do
@@ -432,7 +469,7 @@ defmodule Warn.Config do
   end
 
   def classifier_settings do
-    :persistent_term.get(@classifier_key, @default_classifier_settings)
+    settings_value(:classifier, @classifier_key, @default_classifier_settings)
   end
 
   def upsert_classifier_route(alias_name, params) when is_binary(alias_name) and is_map(params) do
@@ -507,9 +544,18 @@ defmodule Warn.Config do
     end
   end
 
+  defp settings_value(name, key, default) do
+    settings = Warn.StateSync.get(:settings, fn -> %{} end)
+    Map.get_lazy(settings, name, fn -> :persistent_term.get(key, default) end)
+  end
+
+  defp models do
+    Warn.StateSync.get(:deployments, fn -> :persistent_term.get(@models_key, %{}) end)
+  end
+
   def list_models do
     base =
-      :persistent_term.get(@models_key, %{})
+      models()
       |> Enum.map(fn {_name, [first | _]} -> first end)
 
     classifier_aliases =
@@ -527,13 +573,13 @@ defmodule Warn.Config do
   end
 
   def list_all_deployments do
-    :persistent_term.get(@models_key, %{})
+    models()
     |> Map.values()
     |> List.flatten()
   end
 
   def fetch_deployments(model_name) when is_binary(model_name) do
-    case Map.fetch(:persistent_term.get(@models_key, %{}), model_name) do
+    case Map.fetch(models(), model_name) do
       {:ok, [_ | _] = deployments} -> {:ok, deployments}
       _ -> {:error, :model_not_found}
     end

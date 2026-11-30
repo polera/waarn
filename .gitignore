@@ -10,4 +10,6 @@ erl_crash.dump
 /site/public/
 /site/resources/
 /.data/
+/tmp/
+*_PLAN.md
 AGENTS.md

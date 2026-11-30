@@ -1,7 +1,7 @@
 defmodule Warn.Cluster do
   use GenServer
 
-  alias Warn.{Auth, Budget, Cache, Config, Credentials}
+  alias Warn.{Auth, Budget, Cache, Config, Credentials, StateSync}
   alias Warn.Router.DeploymentTracker
 
   @topic "warn:cluster"
@@ -23,6 +23,20 @@ defmodule Warn.Cluster do
   end
 
   def broadcast(event) do
+    event =
+      cond do
+        Warn.KeySync.enabled?() and key_event?(event) ->
+          Warn.KeySync.changed()
+          :key_changed
+
+        StateSync.enabled?() and durable_event?(event) ->
+          StateSync.changed()
+          :state_changed
+
+        true ->
+          event
+      end
+
     if Process.whereis(Warn.PubSub) != nil do
       Phoenix.PubSub.broadcast(Warn.PubSub, @topic, {:cluster_event, Node.self(), event})
     end
@@ -37,7 +51,10 @@ defmodule Warn.Cluster do
 
   @impl true
   def handle_info({:cluster_event, _origin, event}, state) do
-    apply_event(event)
+    unless (StateSync.enabled?() and durable_event?(event)) or
+             (Warn.KeySync.enabled?() and key_event?(event)),
+           do: apply_event(event)
+
     {:noreply, state}
   end
 
@@ -130,4 +147,28 @@ defmodule Warn.Cluster do
   end
 
   defp apply_event(_), do: :ok
+
+  defp key_event?({:key_upsert, _}), do: true
+  defp key_event?({:key_delete, _, _}), do: true
+  defp key_event?(_), do: false
+
+  defp durable_event?(event) when is_tuple(event) and tuple_size(event) > 0 do
+    elem(event, 0) in [
+      :org_upsert,
+      :org_delete,
+      :team_upsert,
+      :team_delete,
+      :user_upsert,
+      :user_delete,
+      :models,
+      :router_settings,
+      :cache_settings,
+      :guardrails,
+      :classifier_settings,
+      :credential_upsert,
+      :credential_delete
+    ]
+  end
+
+  defp durable_event?(_), do: false
 end

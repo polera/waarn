@@ -30,6 +30,9 @@ defmodule WarnWeb.Plugs.AuthPlug do
 
   defp handle_proxy(conn, token) do
     cond do
+      not Warn.StateSync.ready?() ->
+        halt_json(conn, 503, "service_unavailable", "cluster state is unavailable")
+
       is_nil(token) and not Auth.auth_required?() ->
         assign(conn, :warn_principal, nil)
 
@@ -42,6 +45,9 @@ defmodule WarnWeb.Plugs.AuthPlug do
         else
           {:error, :missing_api_key} ->
             halt_json(conn, 401, "authentication_error", "missing api key")
+
+          {:error, :key_sync_unavailable} ->
+            halt_json(conn, 503, "service_unavailable", "virtual key state is unavailable")
 
           {:error, :invalid_api_key} ->
             halt_json(conn, 401, "authentication_error", "invalid api key")

@@ -21,8 +21,10 @@ defmodule WarnWeb.SettingsLive do
         _ -> 300
       end
 
-    Config.put_cache_settings(%{enabled: enabled, ttl_seconds: ttl})
-    {:noreply, socket |> assign(notice: "Cache settings updated") |> reload()}
+    case Config.put_cache_settings(%{enabled: enabled, ttl_seconds: ttl}) do
+      :ok -> {:noreply, socket |> assign(notice: "Cache settings updated") |> reload()}
+      {:error, _} -> {:noreply, assign(socket, notice: "Could not save cache settings")}
+    end
   end
 
   @impl true
@@ -48,8 +50,10 @@ defmodule WarnWeb.SettingsLive do
         guardrails
       end
 
-    Config.put_guardrails(Enum.reverse(guardrails))
-    {:noreply, socket |> assign(notice: "Guardrails updated") |> reload()}
+    case Config.put_guardrails(Enum.reverse(guardrails)) do
+      :ok -> {:noreply, socket |> assign(notice: "Guardrails updated") |> reload()}
+      {:error, _} -> {:noreply, assign(socket, notice: "Could not save guardrails")}
+    end
   end
 
   @impl true

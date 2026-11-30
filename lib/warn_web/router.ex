@@ -18,6 +18,7 @@ defmodule WarnWeb.Router do
     pipe_through :api
 
     get "/health", WarnWeb.HealthController, :index
+    get "/ready", WarnWeb.HealthController, :ready
   end
 
   scope "/v1", WarnWeb do

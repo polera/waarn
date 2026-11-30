@@ -1,0 +1,128 @@
+defmodule Warn.StateSync do
+  use GenServer
+
+  require Logger
+
+  alias Warn.{Auth, Config, Credentials, Repo}
+
+  @domains %{
+    "identities" => :identities,
+    "credentials" => :credentials,
+    "deployments" => :deployments,
+    "settings" => :settings
+  }
+  @poll_ms 2_000
+
+  def enabled?, do: Warn.KeySync.enabled?()
+
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+
+  def ready? do
+    not enabled?() or fresh?()
+  end
+
+  def get(domain, fallback) do
+    case enabled?() && :persistent_term.get({__MODULE__, domain}, nil) do
+      snapshot when is_map(snapshot) -> snapshot
+      _ -> fallback.()
+    end
+  end
+
+  def changed do
+    if Process.whereis(__MODULE__) do
+      if Repo.in_transaction?() do
+        send(__MODULE__, :refresh)
+      else
+        GenServer.call(__MODULE__, :refresh, 5_000)
+      end
+    end
+
+    :ok
+  catch
+    :exit, _ -> :ok
+  end
+
+  @impl true
+  def init(_) do
+    :ets.new(__MODULE__, [:named_table, :protected, read_concurrency: true])
+    Phoenix.PubSub.subscribe(Warn.PubSub, "warn:cluster")
+    :net_kernel.monitor_nodes(true)
+    send(self(), :poll)
+    {:ok, %{}}
+  end
+
+  @impl true
+  def handle_call(:refresh, _from, state), do: {:reply, :ok, refresh(state)}
+
+  @impl true
+  def handle_info(:poll, state) do
+    state = refresh(state)
+    Process.send_after(self(), :poll, @poll_ms)
+    {:noreply, state}
+  end
+
+  def handle_info(:refresh, state), do: {:noreply, refresh(state)}
+  def handle_info({:nodeup, _}, state), do: {:noreply, refresh(state)}
+
+  def handle_info({:cluster_event, origin, :state_changed}, state) when origin != node(),
+    do: {:noreply, refresh(state)}
+
+  def handle_info(_, state), do: {:noreply, state}
+
+  defp refresh(revisions) do
+    checked_at = now()
+
+    case Repo.transaction(fn ->
+           Repo.query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+           %{rows: rows} = Repo.query!("SELECT domain, revision FROM cluster_state_heads")
+
+           heads =
+             Map.new(rows, fn [name, revision] -> {Map.fetch!(@domains, name), revision} end)
+
+           if map_size(heads) != map_size(@domains), do: Repo.rollback(:incomplete_heads)
+
+           changes =
+             for {domain, revision} <- heads, Map.get(revisions, domain) != revision do
+               case snapshot(domain) do
+                 {:ok, data} -> {domain, data}
+                 {:error, reason} -> Repo.rollback(reason)
+               end
+             end
+
+           {heads, changes}
+         end) do
+      {:ok, {heads, changes}} ->
+        for {domain, data} <- changes, do: :persistent_term.put({__MODULE__, domain}, data)
+        :ets.insert(__MODULE__, {:checked_at, checked_at})
+        heads
+
+      {:error, _} ->
+        refresh_failed(revisions)
+    end
+  rescue
+    _ in [DBConnection.ConnectionError, Postgrex.Error] -> refresh_failed(revisions)
+  end
+
+  defp snapshot(:identities), do: Auth.identities_snapshot()
+  defp snapshot(:credentials), do: Credentials.state_snapshot()
+  defp snapshot(domain), do: Config.state_snapshot(domain)
+
+  defp refresh_failed(revisions) do
+    Logger.warning("durable cluster state refresh failed")
+    revisions
+  end
+
+  defp fresh? do
+    case :ets.lookup(__MODULE__, :checked_at) do
+      [{:checked_at, checked_at}] ->
+        now() - checked_at < Application.get_env(:warn, :key_sync_max_staleness_ms, 10_000)
+
+      [] ->
+        false
+    end
+  rescue
+    ArgumentError -> false
+  end
+
+  defp now, do: System.monotonic_time(:millisecond)
+end

@@ -131,6 +131,17 @@ if config_env() != :test do
     config :warn, valkey_url: valkey_url
   end
 
+  if System.get_env("WARN_KEY_SNAPSHOT_PEERS") == "true" do
+    config :warn, key_snapshot_peers: true
+  end
+
+  if value = System.get_env("WARN_KEY_SYNC_MAX_STALENESS_MS") do
+    case Integer.parse(value) do
+      {ms, ""} when ms > 2_000 -> config :warn, key_sync_max_staleness_ms: ms
+      _ -> raise "WARN_KEY_SYNC_MAX_STALENESS_MS must be an integer greater than 2000"
+    end
+  end
+
   case System.get_env("CLUSTER_STRATEGY") do
     "dns" ->
       config :warn,

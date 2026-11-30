@@ -75,8 +75,8 @@ defmodule Warn.Credentials do
 
   def update_credential(name, provider, secrets)
       when is_binary(name) and name != "" and is_map(secrets) do
-    case :ets.lookup(@table, name) do
-      [{^name, existing}] ->
+    case credential(name) do
+      {:ok, existing} ->
         incoming = normalize_secrets(secrets)
 
         with :ok <- validate_secret_paths(incoming) do
@@ -112,15 +112,15 @@ defmodule Warn.Credentials do
           end
         end
 
-      [] ->
+      :error ->
         {:error, :not_found}
     end
   end
 
   def get_credential(name) when is_binary(name) do
-    case :ets.lookup(@table, name) do
-      [{^name, record}] -> {:ok, public_view(record)}
-      [] -> {:error, :not_found}
+    case credential(name) do
+      {:ok, record} -> {:ok, public_view(record)}
+      :error -> {:error, :not_found}
     end
   end
 
@@ -134,8 +134,9 @@ defmodule Warn.Credentials do
   end
 
   def list_credentials do
-    :ets.tab2list(@table)
-    |> Enum.map(fn {_name, record} -> public_view(record) end)
+    Warn.StateSync.get(:credentials, fn -> Map.new(:ets.tab2list(@table)) end)
+    |> Map.values()
+    |> Enum.map(&public_view/1)
     |> Enum.sort_by(& &1.name)
   end
 
@@ -143,9 +144,22 @@ defmodule Warn.Credentials do
   def fetch_secrets(""), do: :error
 
   def fetch_secrets(name) when is_binary(name) do
-    case :ets.lookup(@table, name) do
-      [{^name, %{secrets: secrets}}] -> {:ok, secrets}
-      [] -> :error
+    case credential(name) do
+      {:ok, %{secrets: secrets}} -> {:ok, secrets}
+      :error -> :error
+    end
+  end
+
+  defp credential(name) do
+    case Warn.StateSync.get(:credentials, fn -> nil end) do
+      nil ->
+        case :ets.lookup(@table, name) do
+          [{^name, record}] -> {:ok, record}
+          [] -> :error
+        end
+
+      records ->
+        Map.fetch(records, name)
     end
   end
 
@@ -188,18 +202,7 @@ defmodule Warn.Credentials do
       case CredentialQueries.list_credentials([]) do
         {:ok, rows} ->
           Enum.each(rows, fn row ->
-            with {:ok, json} <- decrypt(row.encrypted_payload),
-                 {:ok, decoded} <- Jason.decode(json) do
-              record = %{
-                id: Ecto.UUID.load!(row.id),
-                name: row.name,
-                provider: row.provider,
-                secrets: normalize_secrets(decoded),
-                key_preview: row.key_preview,
-                inserted_at: normalize_datetime(row.inserted_at),
-                updated_at: normalize_datetime(row.updated_at)
-              }
-
+            with {:ok, record} <- decode_record(row) do
               :ets.insert(@table, {record.name, record})
             else
               {:error, reason} ->
@@ -213,6 +216,33 @@ defmodule Warn.Credentials do
     end
 
     :ok
+  end
+
+  def state_snapshot do
+    with {:ok, rows} <- CredentialQueries.list_credentials([]) do
+      Enum.reduce_while(rows, {:ok, %{}}, fn row, {:ok, records} ->
+        case decode_record(row) do
+          {:ok, record} -> {:cont, {:ok, Map.put(records, record.name, record)}}
+          {:error, _} = error -> {:halt, error}
+        end
+      end)
+    end
+  end
+
+  defp decode_record(row) do
+    with {:ok, json} <- decrypt(row.encrypted_payload),
+         {:ok, decoded} <- Jason.decode(json) do
+      {:ok,
+       %{
+         id: Ecto.UUID.load!(row.id),
+         name: row.name,
+         provider: row.provider,
+         secrets: normalize_secrets(decoded),
+         key_preview: row.key_preview,
+         inserted_at: normalize_datetime(row.inserted_at),
+         updated_at: normalize_datetime(row.updated_at)
+       }}
+    end
   end
 
   defp validate_secret_paths(%{credentials_file: path}) when is_binary(path) and path != "" do

@@ -1,6 +1,7 @@
 defmodule Warn.ConfigTest do
   use ExUnit.Case, async: false
 
+  alias Warn.Budget.Pricing
   alias Warn.Config
 
   setup do
@@ -26,6 +27,25 @@ defmodule Warn.ConfigTest do
     Enum.each(deps_a, fn dep ->
       assert {:ok, _} = Ecto.UUID.dump(dep.id)
     end)
+  end
+
+  test "the default config routes to bundled models with token pricing" do
+    {models, router, _, _, classifier} = Config.load_file("warn.yaml")
+    %{default_model: default_model, label_map: label_map} = classifier.routes["auto"]
+
+    assert [_ | _] = router.fallbacks[default_model]
+
+    fallback_models = Map.keys(router.fallbacks) ++ List.flatten(Map.values(router.fallbacks))
+    routed_models = [default_model | Map.values(label_map)] ++ fallback_models
+
+    for name <- Enum.uniq(routed_models) do
+      assert [_ | _] = Map.fetch!(models, name)
+    end
+
+    for deployment <- List.flatten(Map.values(models)), deployment.provider != :openrouter do
+      {input, output} = Pricing.lookup(deployment.model)
+      assert input > 0 and output > 0, "missing token pricing for #{deployment.model}"
+    end
   end
 
   test "merge_repo_deployments adds DB deployments, overrides YAML edits, and suppresses disabled ones" do

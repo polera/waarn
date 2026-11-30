@@ -1,5 +1,9 @@
 defmodule Warn.Budget.Pricing do
   @prices %{
+    "gpt-6-luna" => {0.10, 0.50},
+    "gemini-4-hydrogen" => {1.50, 7.50},
+    "claude-sonnet-5-5" => {2.00, 10.00},
+    "global.anthropic.claude-sonnet-5-5" => {2.00, 10.00},
     "gpt-4o" => {2.50, 10.00},
     "gpt-4o-mini" => {0.15, 0.60},
     "o3-mini" => {1.10, 4.40},

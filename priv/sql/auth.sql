@@ -132,6 +132,13 @@ SELECT
 FROM api_keys
 ORDER BY inserted_at DESC;
 
+-- name: list_key_changes
+SELECT changes.revision, changes.key_id, keys.*
+FROM key_changes AS changes
+LEFT JOIN api_keys AS keys ON keys.id = changes.key_id
+WHERE changes.revision > :revision
+ORDER BY changes.revision;
+
 -- name: update_api_key
 UPDATE api_keys
 SET organization_id = :organization_id,

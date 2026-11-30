@@ -20,6 +20,7 @@ defmodule Warn.Application do
       ] ++
         repo_children() ++
         [Warn.Config, Warn.Cluster] ++
+        key_sync_children() ++
         cluster_children() ++
         valkey_children() ++
         [
@@ -29,6 +30,10 @@ defmodule Warn.Application do
 
     opts = [strategy: :one_for_one, name: Warn.Supervisor]
     Supervisor.start_link(children, opts)
+  end
+
+  defp key_sync_children do
+    if Warn.KeySync.enabled?(), do: [Warn.KeySync, Warn.StateSync], else: []
   end
 
   defp cluster_children do

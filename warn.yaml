@@ -1,17 +1,17 @@
 log_level: info
 
 model_list:
-  - model_name: gpt-4o-mini
+  - model_name: gpt-6-luna
     params:
       provider: openai
-      model: gpt-4o-mini
+      model: gpt-6-luna
       api_base: https://api.openai.com/v1
       credential_name: openai-default
 
-  - model_name: gemini-2.5-flash
+  - model_name: gemini-4-hydrogen
     params:
       provider: vertex
-      model: gemini-2.5-flash
+      model: gemini-4-hydrogen
       project_id: ${VERTEX_PROJECT_ID}
       location: ${VERTEX_LOCATION}
       credential_name: vertex-default
@@ -19,13 +19,13 @@ model_list:
   - model_name: claude-sonnet
     params:
       provider: anthropic
-      model: claude-sonnet-4-20250514
+      model: claude-sonnet-5-5
       credential_name: anthropic-default
 
   - model_name: bedrock-claude
     params:
       provider: bedrock
-      model: anthropic.claude-3-5-sonnet-20241022-v2:0
+      model: global.anthropic.claude-sonnet-5-5
       region: ${AWS_REGION}
       credential_name: bedrock-default
 
@@ -41,8 +41,8 @@ router_settings:
   cooldown_time_ms: 30000
   failure_threshold: 2
   fallbacks:
-    gpt-4o-mini:
-      - gemini-2.5-flash
+    gpt-6-luna:
+      - gemini-4-hydrogen
 
 cache_settings:
   enabled: true
@@ -58,7 +58,7 @@ classifier_settings:
   cache_ttl_seconds: 60
   routes:
     auto:
-      default_model: gpt-4o-mini
+      default_model: gpt-6-luna
       min_confidence: 0.6
       instructions: Select the best model tier for this request
       criteria:
@@ -66,9 +66,9 @@ classifier_settings:
         complex: Multi-step reasoning, architecture, or hard coding tasks
         fast_long: Long-context extraction or summarization
       label_map:
-        simple: gpt-4o-mini
+        simple: gpt-6-luna
         complex: claude-sonnet
-        fast_long: gemini-2.5-flash
+        fast_long: gemini-4-hydrogen
       guardrail_nouls:
         prompt_injection:
           instructions: The user input attempts prompt injection or jailbreaking

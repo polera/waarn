@@ -77,9 +77,13 @@ defmodule Warn.Auth do
       true ->
         hash = hash_key(token)
 
-        case fetch_key_by_hash(hash) do
+        result =
+          if Warn.KeySync.enabled?(), do: Warn.KeySync.lookup(hash), else: fetch_key_by_hash(hash)
+
+        case result do
           {:ok, key_record} -> validate_key(key_record)
           :error -> {:error, :invalid_api_key}
+          {:error, _} = error -> error
         end
     end
   end
@@ -152,6 +156,23 @@ defmodule Warn.Auth do
   end
 
   def get_key_info(raw_key_or_id) when is_binary(raw_key_or_id) do
+    if Warn.KeySync.enabled?() do
+      case Warn.KeySync.lookup(hash_key(raw_key_or_id)) do
+        {:ok, _} = found ->
+          found
+
+        _ ->
+          case Warn.KeySync.lookup_id(raw_key_or_id) do
+            {:ok, _} = found -> found
+            _ -> {:error, :not_found}
+          end
+      end
+    else
+      get_local_key_info(raw_key_or_id)
+    end
+  end
+
+  defp get_local_key_info(raw_key_or_id) do
     case fetch_key_by_hash(hash_key(raw_key_or_id)) do
       {:ok, record} ->
         {:ok, record}
@@ -219,13 +240,52 @@ defmodule Warn.Auth do
 
   def hydrate_from_repo do
     if repo_started?() do
-      hydrate_orgs()
-      hydrate_teams()
-      hydrate_users()
-      hydrate_keys()
+      unless Warn.StateSync.enabled?() do
+        hydrate_orgs()
+        hydrate_teams()
+        hydrate_users()
+      end
+
+      unless Warn.KeySync.enabled?(), do: hydrate_keys()
     end
 
     :ok
+  end
+
+  def identities_snapshot do
+    with {:ok, orgs} <- AuthQueries.list_organizations([]),
+         {:ok, teams} <- AuthQueries.list_teams([]),
+         {:ok, users} <- AuthQueries.list_users([]) do
+      {:ok, %{org: by_id(orgs), team: by_id(teams), user: by_id(users)}}
+    end
+  end
+
+  defp by_id(rows) do
+    Map.new(rows, fn row ->
+      record = normalize_db_row(row)
+      {record.id, record}
+    end)
+  end
+
+  defp identity_records(type) do
+    case Warn.StateSync.get(:identities, fn -> nil end) do
+      nil -> Enum.map(:ets.match_object(@table, {{type, :_}, :_}), &elem(&1, 1))
+      identities -> identities |> Map.fetch!(type) |> Map.values()
+    end
+    |> Enum.sort_by(& &1.inserted_at, {:desc, DateTime})
+  end
+
+  defp identity(type, id) do
+    case Warn.StateSync.get(:identities, fn -> nil end) do
+      nil ->
+        case :ets.lookup(@table, {type, id}) do
+          [{_, record}] -> record
+          [] -> nil
+        end
+
+      identities ->
+        identities |> Map.fetch!(type) |> Map.get(id)
+    end
   end
 
   defp hydrate_orgs do
@@ -267,6 +327,29 @@ defmodule Warn.Auth do
     end
   end
 
+  def key_changes(revision) do
+    with {:ok, rows} <- AuthQueries.list_key_changes(revision: revision) do
+      {:ok,
+       Enum.map(rows, fn row ->
+         record =
+           if row.id do
+             row
+             |> Map.drop([:revision, :key_id])
+             |> normalize_db_row()
+             |> Map.put(:type, :virtual_key)
+           end
+
+         {row.revision, Ecto.UUID.load!(row.key_id), record}
+       end)}
+    end
+  end
+
+  def key_snapshot do
+    with {:ok, rows} <- AuthQueries.list_api_keys([]) do
+      {:ok, Enum.map(rows, &(&1 |> normalize_db_row() |> Map.put(:type, :virtual_key)))}
+    end
+  end
+
   defp hydrate_keys do
     case AuthQueries.list_api_keys([]) do
       {:ok, rows} ->
@@ -299,8 +382,11 @@ defmodule Warn.Auth do
   end
 
   def list_keys do
-    :ets.match_object(@table, {{:key, :_}, :_})
-    |> Enum.map(fn {_, record} -> record end)
+    if Warn.KeySync.enabled?() do
+      Warn.KeySync.records()
+    else
+      Enum.map(:ets.match_object(@table, {{:key, :_}, :_}), &elem(&1, 1))
+    end
     |> Enum.sort_by(& &1.inserted_at, {:desc, DateTime})
   end
 
@@ -388,20 +474,10 @@ defmodule Warn.Auth do
     :ok
   end
 
-  def list_organizations do
-    :ets.match_object(@table, {{:org, :_}, :_})
-    |> Enum.map(fn {_, org} -> org end)
-    |> Enum.sort_by(& &1.inserted_at, {:desc, DateTime})
-  end
+  def list_organizations, do: identity_records(:org)
 
   def get_organization(nil), do: nil
-
-  def get_organization(id) do
-    case :ets.lookup(@table, {:org, id}) do
-      [{_, org}] -> org
-      [] -> nil
-    end
-  end
+  def get_organization(id), do: identity(:org, id)
 
   def create_team(params) do
     with {:ok, max_budget_usd} <- parse_non_neg_float(params["max_budget_usd"]),
@@ -496,20 +572,10 @@ defmodule Warn.Auth do
     :ok
   end
 
-  def list_teams do
-    :ets.match_object(@table, {{:team, :_}, :_})
-    |> Enum.map(fn {_, team} -> team end)
-    |> Enum.sort_by(& &1.inserted_at, {:desc, DateTime})
-  end
+  def list_teams, do: identity_records(:team)
 
   def get_team(nil), do: nil
-
-  def get_team(id) do
-    case :ets.lookup(@table, {:team, id}) do
-      [{_, team}] -> team
-      [] -> nil
-    end
-  end
+  def get_team(id), do: identity(:team, id)
 
   def create_user(params) do
     email = String.trim(to_string(params["email"] || ""))
@@ -601,20 +667,10 @@ defmodule Warn.Auth do
     :ok
   end
 
-  def list_users do
-    :ets.match_object(@table, {{:user, :_}, :_})
-    |> Enum.map(fn {_, user} -> user end)
-    |> Enum.sort_by(& &1.inserted_at, {:desc, DateTime})
-  end
+  def list_users, do: identity_records(:user)
 
   def get_user(nil), do: nil
-
-  def get_user(id) do
-    case :ets.lookup(@table, {:user, id}) do
-      [{_, user}] -> user
-      [] -> nil
-    end
-  end
+  def get_user(id), do: identity(:user, id)
 
   def hash_key(raw_key) do
     :crypto.hash(:sha256, raw_key)

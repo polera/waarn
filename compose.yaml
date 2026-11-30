@@ -36,6 +36,8 @@ services:
       RELEASE_COOKIE: ${RELEASE_COOKIE:-warn_cluster_cookie}
       CLUSTER_STRATEGY: ${CLUSTER_STRATEGY:-epmd}
       CLUSTER_HOSTS: ${CLUSTER_HOSTS:-warn1@warn1,warn2@warn2}
+      WARN_KEY_SNAPSHOT_PEERS: ${WARN_KEY_SNAPSHOT_PEERS:-false}
+      WARN_KEY_SYNC_MAX_STALENESS_MS: ${WARN_KEY_SYNC_MAX_STALENESS_MS:-10000}
       DATABASE_URL: ecto://${POSTGRES_USER:-warn}:${POSTGRES_PASSWORD:-warn}@postgres:5432/${POSTGRES_DB:-warn}
       VALKEY_URL: redis://:${VALKEY_PASSWORD:-warn_local_dev_valkey}@valkey:6379/0
       WARN_CONFIG_PATH: /app/warn.yaml
@@ -45,7 +47,7 @@ services:
       WARN_MASTER_KEY: ${WARN_MASTER_KEY:-}
       WARN_ENCRYPTION_KEY: ${WARN_ENCRYPTION_KEY:-warn_local_dev_encryption_key}
       VERTEX_PROJECT_ID: ${VERTEX_PROJECT_ID:-}
-      VERTEX_LOCATION: ${VERTEX_LOCATION:-us-central1}
+      VERTEX_LOCATION: ${VERTEX_LOCATION:-global}
       AWS_REGION: ${AWS_REGION:-us-east-1}
     ports:
       - "127.0.0.1:4000:4000"
@@ -69,6 +71,8 @@ services:
       RELEASE_COOKIE: ${RELEASE_COOKIE:-warn_cluster_cookie}
       CLUSTER_STRATEGY: ${CLUSTER_STRATEGY:-epmd}
       CLUSTER_HOSTS: ${CLUSTER_HOSTS:-warn1@warn1,warn2@warn2}
+      WARN_KEY_SNAPSHOT_PEERS: ${WARN_KEY_SNAPSHOT_PEERS:-false}
+      WARN_KEY_SYNC_MAX_STALENESS_MS: ${WARN_KEY_SYNC_MAX_STALENESS_MS:-10000}
       DATABASE_URL: ecto://${POSTGRES_USER:-warn}:${POSTGRES_PASSWORD:-warn}@postgres:5432/${POSTGRES_DB:-warn}
       VALKEY_URL: redis://:${VALKEY_PASSWORD:-warn_local_dev_valkey}@valkey:6379/0
       WARN_CONFIG_PATH: /app/warn.yaml
@@ -78,7 +82,7 @@ services:
       WARN_MASTER_KEY: ${WARN_MASTER_KEY:-}
       WARN_ENCRYPTION_KEY: ${WARN_ENCRYPTION_KEY:-warn_local_dev_encryption_key}
       VERTEX_PROJECT_ID: ${VERTEX_PROJECT_ID:-}
-      VERTEX_LOCATION: ${VERTEX_LOCATION:-us-central1}
+      VERTEX_LOCATION: ${VERTEX_LOCATION:-global}
       AWS_REGION: ${AWS_REGION:-us-east-1}
     ports:
       - "127.0.0.1:4010:4000"

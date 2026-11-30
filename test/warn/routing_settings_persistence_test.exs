@@ -8,6 +8,8 @@ defmodule Warn.RoutingSettingsPersistenceTest do
   test "does not change runtime settings or routes when the configured repo is unavailable" do
     classifier = Config.classifier_settings()
     router = Config.router_settings()
+    cache = Config.cache_settings()
+    guardrails = Config.guardrails()
     previous = Application.fetch_env(:warn, :start_repo)
     Application.put_env(:warn, :start_repo, true)
 
@@ -26,8 +28,12 @@ defmodule Warn.RoutingSettingsPersistenceTest do
     assert {:error, :persistence_failed} =
              Config.upsert_classifier_route("not-saved", %{default_model: "fallback"})
 
+    assert {:error, :persistence_failed} = Config.put_cache_settings(%{ttl_seconds: 30})
+    assert {:error, :persistence_failed} = Config.put_guardrails([])
     assert Config.router_settings() == router
     assert Config.classifier_settings() == classifier
+    assert Config.cache_settings() == cache
+    assert Config.guardrails() == guardrails
   end
 
   @tag :tmp_dir
@@ -41,6 +47,12 @@ defmodule Warn.RoutingSettingsPersistenceTest do
     router_settings:
       fallbacks:
         primary: [yaml-fallback]
+    cache_settings:
+      enabled: true
+      ttl_seconds: 75
+    guardrails:
+      - type: max_tokens
+        max_tokens_limit: 250
     classifier_settings:
       api_key: yaml-only-test-key
       routes:
@@ -72,6 +84,10 @@ defmodule Warn.RoutingSettingsPersistenceTest do
     restart_config()
     assert Config.router_settings().fallbacks == %{"primary" => ["yaml-fallback"]}
     assert Config.classifier_settings().routes["auto"].default_model == "yaml-fallback"
+    assert Config.cache_settings() == %{enabled: true, ttl_seconds: 75}
+    assert [%{type: :max_tokens, max_tokens_limit: 250}] = Config.guardrails()
+    assert :ok = Config.put_cache_settings(%{enabled: false, ttl_seconds: 30})
+    assert :ok = Config.put_guardrails([])
 
     assert :ok =
              Config.put_router_settings(%{
@@ -107,6 +123,8 @@ defmodule Warn.RoutingSettingsPersistenceTest do
     restart_config()
 
     assert Config.router_settings() == router
+    assert Config.cache_settings() == %{enabled: false, ttl_seconds: 30}
+    assert Config.guardrails() == []
 
     assert %{
              enabled: true,

@@ -21,6 +21,21 @@ defmodule Warn.Telemetry do
 
   def metrics do
     [
+      counter("warn.key_sync.refresh.count",
+        event_name: [:warn, :key_sync, :refresh],
+        measurement: :count,
+        tags: [:result]
+      ),
+      distribution("warn.key_sync.refresh.duration.milliseconds",
+        event_name: [:warn, :key_sync, :refresh],
+        measurement: :duration,
+        tags: [:result],
+        reporter_options: [buckets: [5, 10, 25, 50, 100, 250, 500, 1000, 5000]]
+      ),
+      last_value("warn.key_sync.applied_revision",
+        event_name: [:warn, :key_sync, :refresh],
+        measurement: :revision
+      ),
       counter("warn.request.count",
         event_name: [:warn, :request, :stop],
         measurement: :count,
