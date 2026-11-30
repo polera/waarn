@@ -21,7 +21,7 @@ defmodule WarnWeb.HealthController do
         "Set WARN_KEY_SNAPSHOT_PEERS=true on participating nodes to opt in to peer-assisted virtual-key bootstrap; " <>
         "it is off by default and requires Postgres and BEAM clustering. Only enable it on trusted clusters: " <>
         "snapshots contain key hashes and authorization metadata. Postgres remains authoritative and supplies " <>
-        "the snapshot if peer transfer is unavailable or fails verification.",
+        "the snapshot if peer transfer is unavailable, fails verification, or uses an unsupported manifest format.",
     responses: [
       ok: {"Ready", "application/json", HealthResponse},
       service_unavailable: {"Not ready", "application/json", HealthResponse}

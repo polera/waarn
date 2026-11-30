@@ -182,8 +182,12 @@ defmodule Warn.KeySync do
   defp read_snapshot(head) do
     if KeySnapshotPeers.enabled?() do
       case KeySnapshotPeers.fetch(head) do
-        {:ok, records, snapshot} -> {:snapshot, head, records, snapshot}
-        :error -> read_database_snapshot(head)
+        {:ok, records, snapshot} ->
+          {:snapshot, head, records, snapshot}
+
+        {:error, reason} ->
+          :telemetry.execute([:warn, :key_snapshot, :fallback], %{count: 1}, %{reason: reason})
+          read_database_snapshot(head)
       end
     else
       read_database_snapshot(head)

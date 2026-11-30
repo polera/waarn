@@ -1,7 +1,15 @@
 defmodule Warn.KeySyncTest do
   use ExUnit.Case, async: false
 
-  alias Warn.{Auth, KeySync, Repo}
+  alias Warn.{
+    Auth,
+    KeySnapshotManifest,
+    KeySnapshotPeers,
+    KeySnapshotTrace,
+    KeySync,
+    Repo,
+    Telemetry
+  }
 
   @tag skip: if(is_nil(System.get_env("WARN_TEST_DATABASE_URL")), do: "No test database URL")
   test "bootstraps virtual keys and catches up after a delete without PubSub" do
@@ -239,6 +247,323 @@ defmodule Warn.KeySyncTest do
     after
       delete_key!(key.id)
       Auth.apply_remote_key_delete(key.key_hash, key.id)
+    end
+  end
+
+  @tag skip: if(is_nil(System.get_env("WARN_TEST_DATABASE_URL")), do: "No test database URL")
+  test "bootstraps verified multi-chunk virtual-key snapshots from two live BEAM peers" do
+    url = System.fetch_env!("WARN_TEST_DATABASE_URL")
+    start_supervised!({Repo, url: url})
+    Ecto.Migrator.run(Repo, :up, all: true)
+    ensure_distribution!()
+    put_env_on_exit(:key_snapshot_peers, true)
+
+    keys = insert_bulk_keys!(502)
+    keys_by_id = Map.new(keys, &{&1.id, &1})
+
+    try do
+      revision = revision!()
+      start_supervised!(KeySync)
+
+      assert :ok =
+               await(fn ->
+                 match?(
+                   [
+                     {:peer_snapshot, %KeySnapshotManifest{revision: ^revision, digests: digests},
+                      _}
+                   ]
+                   when tuple_size(digests) >= 2,
+                   :ets.lookup(KeySync, :peer_snapshot)
+                 )
+               end)
+
+      [{:peer_snapshot, manifest, chunks}] = :ets.lookup(KeySync, :peer_snapshot)
+      chunk_count = KeySnapshotManifest.count(manifest)
+      assert chunk_count >= 2
+
+      chunk_0_key = chunk_sample_key!(elem(chunks, 0), keys_by_id)
+      chunk_1_key = chunk_sample_key!(elem(chunks, 1), keys_by_id)
+      chunk_0_id = chunk_0_key.id
+      chunk_1_id = chunk_1_key.id
+
+      {seed_peer, seed_node} = start_warn_peer!(url, ~c"warn_seed")
+
+      try do
+        assert Node.connect(seed_node)
+        assert {:ok, _} = :peer.call(seed_peer, Application, :ensure_all_started, [:warn], 30_000)
+
+        assert :ok =
+                 await(
+                   fn -> :peer.call(seed_peer, KeySnapshotPeers, :available?, [manifest]) end,
+                   System.monotonic_time(:millisecond) + 10_000
+                 )
+
+        {joiner_peer, joiner_node} = start_warn_peer!(url, ~c"warn_joiner")
+
+        try do
+          assert {:ok, _} = :peer.call(joiner_peer, KeySnapshotTrace, :start, [])
+          assert Node.connect(joiner_node)
+          assert :peer.call(joiner_peer, Node, :connect, [seed_node], 30_000)
+
+          assert :ok =
+                   await(
+                     fn ->
+                       peers = :peer.call(joiner_peer, Node, :list, [])
+                       node() in peers and seed_node in peers
+                     end,
+                     System.monotonic_time(:millisecond) + 30_000
+                   )
+
+          assert {:ok, _} =
+                   :peer.call(joiner_peer, Application, :ensure_all_started, [:warn], 30_000)
+
+          assert :ok =
+                   await(
+                     fn ->
+                       :peer.call(joiner_peer, KeySync, :ready?, []) and
+                         match?(
+                           {:ok, %{id: ^chunk_0_id}},
+                           :peer.call(joiner_peer, Auth, :authenticate, [chunk_0_key.key])
+                         ) and
+                         match?(
+                           {:ok, %{id: ^chunk_1_id}},
+                           :peer.call(joiner_peer, Auth, :authenticate, [chunk_1_key.key])
+                         )
+                     end,
+                     System.monotonic_time(:millisecond) + 10_000
+                   )
+
+          assert {^revision, _} = :peer.call(joiner_peer, :sys, :get_state, [KeySync])
+
+          metrics = :peer.call(joiner_peer, Telemetry, :scrape, [])
+          assert metrics =~ ~s(warn_key_sync_refresh_count{result="peer_snapshot"})
+          refute metrics =~ ~s(warn_key_sync_refresh_count{result="snapshot"})
+
+          assert :ok =
+                   await(fn ->
+                     events = :peer.call(joiner_peer, KeySnapshotTrace, :events, [])
+
+                     Enum.count(events.chunks, &(elem(&1, 1) == revision)) >= chunk_count and
+                       Enum.count(events.verifications, &(elem(&1, 0) == revision)) >= chunk_count
+                   end)
+
+          events = :peer.call(joiner_peer, KeySnapshotTrace, :events, [])
+          chunk_fetches = Enum.filter(events.chunks, &(elem(&1, 1) == revision))
+          verifications = Enum.filter(events.verifications, &(elem(&1, 0) == revision))
+          expected_indices = MapSet.new(0..(chunk_count - 1))
+
+          assert Enum.all?(chunk_fetches, &(elem(&1, 3) == :ok))
+          assert MapSet.new(chunk_fetches, &elem(&1, 0)) == MapSet.new([node(), seed_node])
+          assert MapSet.new(chunk_fetches, &elem(&1, 2)) == expected_indices
+
+          assert Enum.all?(verifications, &(elem(&1, 2) == :ok))
+          assert MapSet.new(verifications, &elem(&1, 1)) == expected_indices
+        after
+          :peer.stop(joiner_peer)
+        end
+      after
+        :peer.stop(seed_peer)
+      end
+    after
+      stop_supervised(KeySync)
+      delete_keys!(Enum.map(keys, & &1.id))
+    end
+  end
+
+  @tag skip: if(is_nil(System.get_env("WARN_TEST_DATABASE_URL")), do: "No test database URL")
+  test "falls back to Postgres when live peers exist but the authoritative manifest uses an unsupported format" do
+    url = System.fetch_env!("WARN_TEST_DATABASE_URL")
+    start_supervised!({Repo, url: url})
+    Ecto.Migrator.run(Repo, :up, all: true)
+    ensure_distribution!()
+    put_env_on_exit(:key_snapshot_peers, true)
+
+    assert {:ok, key} = Auth.generate_key()
+    key_id = key.id
+
+    try do
+      revision = revision!()
+      start_supervised!(KeySync)
+
+      assert :ok =
+               await(fn ->
+                 match?(
+                   [{:peer_snapshot, %KeySnapshotManifest{revision: ^revision}, _}],
+                   :ets.lookup(KeySync, :peer_snapshot)
+                 )
+               end)
+
+      [{:peer_snapshot, manifest, _}] = :ets.lookup(KeySync, :peer_snapshot)
+
+      {seed_peer, seed_node} = start_warn_peer!(url, ~c"warn_mixed_seed")
+
+      try do
+        assert Node.connect(seed_node)
+        assert {:ok, _} = :peer.call(seed_peer, Application, :ensure_all_started, [:warn], 30_000)
+
+        assert :ok =
+                 await(
+                   fn -> :peer.call(seed_peer, KeySnapshotPeers, :available?, [manifest]) end,
+                   System.monotonic_time(:millisecond) + 10_000
+                 )
+
+        unsupported_version = KeySnapshotManifest.version() + 1
+
+        Repo.query!(
+          """
+          INSERT INTO key_snapshot_manifests (id, revision, digests, format_version)
+          VALUES (1, $1, $2, $3)
+          ON CONFLICT (id) DO UPDATE SET
+            revision = EXCLUDED.revision,
+            digests = EXCLUDED.digests,
+            format_version = EXCLUDED.format_version
+          """,
+          [revision, Tuple.to_list(manifest.digests), unsupported_version]
+        )
+
+        {joiner_peer, joiner_node} = start_warn_peer!(url, ~c"warn_mixed_joiner")
+
+        try do
+          assert {:ok, _} = :peer.call(joiner_peer, KeySnapshotTrace, :start, [])
+          assert Node.connect(joiner_node)
+          assert :peer.call(joiner_peer, Node, :connect, [seed_node], 30_000)
+
+          assert :ok =
+                   await(
+                     fn ->
+                       peers = :peer.call(joiner_peer, Node, :list, [])
+                       node() in peers and seed_node in peers
+                     end,
+                     System.monotonic_time(:millisecond) + 30_000
+                   )
+
+          assert {:ok, _} =
+                   :peer.call(joiner_peer, Application, :ensure_all_started, [:warn], 30_000)
+
+          assert :ok =
+                   await(
+                     fn ->
+                       :peer.call(joiner_peer, KeySync, :ready?, []) and
+                         match?(
+                           {:ok, %{id: ^key_id}},
+                           :peer.call(joiner_peer, Auth, :authenticate, [key.key])
+                         )
+                     end,
+                     System.monotonic_time(:millisecond) + 10_000
+                   )
+
+          assert {^revision, _} = :peer.call(joiner_peer, :sys, :get_state, [KeySync])
+
+          metrics = :peer.call(joiner_peer, Telemetry, :scrape, [])
+          assert metrics =~ ~s(warn_key_snapshot_fallback_count{reason="incompatible_format"})
+          assert metrics =~ ~s(warn_key_sync_refresh_count{result="snapshot"})
+          refute metrics =~ ~s(warn_key_sync_refresh_count{result="peer_snapshot"})
+
+          events = :peer.call(joiner_peer, KeySnapshotTrace, :events, [])
+          assert events.chunks == []
+
+          assert %{rows: [[^revision, ^unsupported_version]]} =
+                   Repo.query!(
+                     "SELECT revision, format_version FROM key_snapshot_manifests WHERE id = 1"
+                   )
+        after
+          :peer.stop(joiner_peer)
+        end
+      after
+        :peer.stop(seed_peer)
+      end
+    after
+      stop_supervised(KeySync)
+      delete_key!(key.id)
+      Auth.apply_remote_key_delete(key.key_hash, key.id)
+      Repo.query!("DELETE FROM key_snapshot_manifests WHERE id = 1")
+    end
+  end
+
+  defp start_warn_peer!(url, prefix) do
+    {:ok, peer, node_name} =
+      :peer.start_link(%{
+        name: :peer.random_name(prefix),
+        host: ~c"localhost",
+        longnames: false,
+        connection: :standard_io,
+        args: [~c"-setcookie", Atom.to_charlist(Node.get_cookie())]
+      })
+
+    assert :ok = :peer.call(peer, :code, :add_paths, [:code.get_path()])
+    assert :ok = :peer.call(peer, Application, :put_env, [:warn, Repo, [url: url]])
+    assert :ok = :peer.call(peer, Application, :put_env, [:warn, :start_repo, true])
+
+    assert :ok =
+             :peer.call(peer, Application, :put_env, [
+               :warn,
+               :cluster_topologies,
+               [test: [strategy: Cluster.Strategy.Epmd, config: [hosts: []]]]
+             ])
+
+    assert :ok = :peer.call(peer, Application, :put_env, [:warn, :key_snapshot_peers, true])
+
+    {peer, node_name}
+  end
+
+  defp put_env_on_exit(name, value) do
+    old = Application.fetch_env(:warn, name)
+    Application.put_env(:warn, name, value)
+
+    on_exit(fn ->
+      case old do
+        {:ok, previous} -> Application.put_env(:warn, name, previous)
+        :error -> Application.delete_env(:warn, name)
+      end
+    end)
+  end
+
+  defp insert_bulk_keys!(count) do
+    keys =
+      for i <- 1..count do
+        id = Ecto.UUID.generate()
+
+        raw_key =
+          "sk-warn-bulk-#{i}-" <>
+            (:crypto.strong_rand_bytes(16) |> Base.url_encode64(padding: false))
+
+        %{
+          id: id,
+          key: raw_key,
+          key_prefix: String.slice(raw_key, 0, 12),
+          key_hash: Auth.hash_key(raw_key)
+        }
+      end
+
+    Repo.query!(
+      """
+      INSERT INTO api_keys (id, key_prefix, key_hash, allowed_models, inserted_at, updated_at)
+      SELECT id, key_prefix, key_hash, '{}'::text[], NOW(), NOW()
+      FROM UNNEST($1::uuid[], $2::text[], $3::text[]) AS t(id, key_prefix, key_hash)
+      """,
+      [
+        Enum.map(keys, &Ecto.UUID.dump!(&1.id)),
+        Enum.map(keys, & &1.key_prefix),
+        Enum.map(keys, & &1.key_hash)
+      ]
+    )
+
+    keys
+  end
+
+  defp delete_keys!(ids) do
+    Repo.query!("DELETE FROM api_keys WHERE id = ANY($1::uuid[])", [
+      Enum.map(ids, &Ecto.UUID.dump!/1)
+    ])
+  end
+
+  defp chunk_sample_key!(chunk_binary, keys_by_id) do
+    chunk_binary
+    |> :erlang.binary_to_term([:safe])
+    |> Enum.find_value(fn record -> Map.get(keys_by_id, record.id) end)
+    |> case do
+      nil -> raise "no test key found in snapshot chunk"
+      key -> key
     end
   end
 

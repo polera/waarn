@@ -139,6 +139,11 @@ LEFT JOIN api_keys AS keys ON keys.id = changes.key_id
 WHERE changes.revision > :revision
 ORDER BY changes.revision;
 
+-- name: get_key_snapshot_manifest
+SELECT format_version, digests
+FROM key_snapshot_manifests
+WHERE id = 1 AND revision = :revision;
+
 -- name: update_api_key
 UPDATE api_keys
 SET organization_id = :organization_id,

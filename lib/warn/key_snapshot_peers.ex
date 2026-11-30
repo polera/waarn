@@ -1,5 +1,6 @@
 defmodule Warn.KeySnapshotPeers do
   alias Warn.{KeySnapshotFetch, KeySnapshotManifest, KeySync, Repo}
+  alias Warn.Queries.Auth, as: AuthQueries
 
   @chunk_size 500
 
@@ -30,20 +31,39 @@ defmodule Warn.KeySnapshotPeers do
 
   def fetch(revision) do
     with [_ | _] = peers <- Node.list(),
-         %{rows: [[digests]]} <-
-           Repo.query!(
-             "SELECT digests FROM key_snapshot_manifests WHERE id = 1 AND revision = $1 AND format_version = $2",
-             [revision, KeySnapshotManifest.version()]
-           ),
-         manifest = %{KeySnapshotManifest.build(revision, []) | digests: List.to_tuple(digests)},
+         {:ok, manifest} <- read_manifest(revision),
          {:ok, chunks} <- fetch_within_budget(peers, manifest) do
-      records = Enum.flat_map(chunks, &:erlang.binary_to_term(&1, [:safe]))
+      records = Enum.flat_map(chunks, &Plug.Crypto.non_executable_binary_to_term(&1, [:safe]))
       {:ok, records, {manifest, List.to_tuple(chunks)}}
     else
-      _ -> :error
+      [] -> {:error, :no_peers}
+      {:error, reason} -> {:error, reason}
     end
   rescue
-    ArgumentError -> :error
+    ArgumentError -> {:error, :invalid_snapshot}
+  end
+
+  defp read_manifest(revision) do
+    version = KeySnapshotManifest.version()
+
+    case AuthQueries.get_key_snapshot_manifest(revision: revision) do
+      {:ok, [%{format_version: ^version, digests: digests}]} ->
+        {:ok,
+         %KeySnapshotManifest{
+           revision: revision,
+           version: version,
+           digests: List.to_tuple(digests)
+         }}
+
+      {:ok, [_]} ->
+        {:error, :incompatible_format}
+
+      {:ok, []} ->
+        {:error, :manifest_missing}
+
+      {:error, reason} ->
+        Repo.rollback(reason)
+    end
   end
 
   def available?(manifest) do
@@ -69,10 +89,14 @@ defmodule Warn.KeySnapshotPeers do
       Task.async(fn ->
         case available_peers(peers, manifest) do
           [] ->
-            :error
+            {:error, :no_sources}
 
           sources ->
-            KeySnapshotFetch.fetch(manifest, sources, &request_chunk/3, fn _, _ -> :error end)
+            case KeySnapshotFetch.fetch(manifest, sources, &request_chunk/3, fn _, _ -> :error end) do
+              {:ok, chunks} -> {:ok, chunks}
+              {:error, {:chunk_unavailable, _}} -> {:error, :chunk_unavailable}
+              {:error, {:chunk_task_failed, _}} -> {:error, :chunk_task_failed}
+            end
         end
       end)
 
@@ -82,7 +106,7 @@ defmodule Warn.KeySnapshotPeers do
 
       nil ->
         Task.shutdown(task, :brutal_kill)
-        :error
+        {:error, :timeout}
     end
   end
 

@@ -70,8 +70,25 @@ defmodule Warn.StateSync do
   def handle_info(_, state), do: {:noreply, state}
 
   defp refresh(revisions) do
-    checked_at = now()
+    started_at = now()
+    {result, next_revisions} = refresh(revisions, started_at)
 
+    :telemetry.execute(
+      [:warn, :state_sync, :refresh],
+      %{count: 1, duration: now() - started_at},
+      %{result: result}
+    )
+
+    for {domain, revision} <- next_revisions do
+      :telemetry.execute([:warn, :state_sync, :applied_revision], %{revision: revision}, %{
+        domain: domain
+      })
+    end
+
+    next_revisions
+  end
+
+  defp refresh(revisions, checked_at) do
     case Repo.transaction(fn ->
            Repo.query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
            %{rows: rows} = Repo.query!("SELECT domain, revision FROM cluster_state_heads")
@@ -94,7 +111,8 @@ defmodule Warn.StateSync do
       {:ok, {heads, changes}} ->
         for {domain, data} <- changes, do: :persistent_term.put({__MODULE__, domain}, data)
         :ets.insert(__MODULE__, {:checked_at, checked_at})
-        heads
+        result = if changes == [], do: :unchanged, else: :snapshot
+        {result, heads}
 
       {:error, _} ->
         refresh_failed(revisions)
@@ -109,7 +127,7 @@ defmodule Warn.StateSync do
 
   defp refresh_failed(revisions) do
     Logger.warning("durable cluster state refresh failed")
-    revisions
+    {:error, revisions}
   end
 
   defp fresh? do
