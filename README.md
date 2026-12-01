@@ -1,4 +1,4 @@
-# waarn - Workflow-Aware Routing Network
+# waarn - Workflow Aware Agent Routing Network
 
 OpenAI-compatible AI Gateway written in Elixir/OTP with multi-provider routing (OpenAI, GCP Vertex AI, Anthropic, AWS Bedrock, OpenRouter), Jev classifier auto-routing, virtual keys, rate limiting, budgets with upstream cost accounting, tenant-scoped caching, guardrails, and a Phoenix LiveView admin UI with full CRUD for organizations, teams, users, virtual keys, model deployments, routing/classifier settings, encrypted provider credentials, and filtered spend analytics.
 
