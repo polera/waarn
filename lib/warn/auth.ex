@@ -7,6 +7,7 @@ defmodule Warn.Auth do
   alias Warn.Queries.Auth, as: AuthQueries
 
   @table :warn_auth_store
+  @user_roles ~w(member org_admin global_admin)
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -581,6 +582,7 @@ defmodule Warn.Auth do
     email = String.trim(to_string(params["email"] || ""))
 
     with :ok <- validate_unique_email(email, nil),
+         {:ok, role} <- parse_user_role(params, "member"),
          {:ok, max_budget_usd} <- parse_non_neg_float(params["max_budget_usd"]) do
       now = DateTime.utc_now()
 
@@ -588,7 +590,7 @@ defmodule Warn.Auth do
         id: Ecto.UUID.generate(),
         team_id: blank_to_nil(params["team_id"]),
         email: email,
-        role: non_empty_string(params["role"], "member"),
+        role: role,
         max_budget_usd: max_budget_usd,
         inserted_at: now,
         updated_at: now
@@ -615,13 +617,14 @@ defmodule Warn.Auth do
             else: user.email
 
         with :ok <- validate_unique_email(next_email, id),
+             {:ok, role} <- parse_user_role(params, user.role),
              {:ok, max_budget_usd} <-
                maybe_parse_non_neg_float(params, "max_budget_usd", user.max_budget_usd) do
           updated =
             user
             |> maybe_update(:team_id, params, "team_id", &blank_to_nil/1)
             |> Map.put(:email, next_email)
-            |> maybe_update(:role, params, "role", &non_empty_string(&1, user.role))
+            |> Map.put(:role, role)
             |> Map.put(:max_budget_usd, max_budget_usd)
             |> Map.put(:updated_at, DateTime.utc_now())
 
@@ -795,6 +798,14 @@ defmodule Warn.Auth do
       Map.put(record, field, transform.(Map.get(params, key)))
     else
       record
+    end
+  end
+
+  defp parse_user_role(params, current) do
+    case Map.fetch(params, "role") do
+      :error -> {:ok, current}
+      {:ok, role} when role in @user_roles -> {:ok, role}
+      {:ok, _} -> {:error, :invalid_role}
     end
   end
 

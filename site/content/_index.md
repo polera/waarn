@@ -23,3 +23,14 @@ Route OpenAI-compatible traffic across **OpenAI**, **GCP Vertex AI**, **Anthropi
 - Virtual API keys, atomic micro-USD key/user/team/org budgets (with upstream cost accounting and vendor-prefixed pricing) with full-history Postgres hydration, **Valkey**-backed RPM/TPM rate limits & tenant-scoped response caching, and pluggable guardrails (`MaxTokens`, Luhn-verified `PIIRedaction`)
 - Fail-closed production security: PBKDF2 credential key derivation, SSRF and secrets-path validation, strict CSP and LiveView origin checks, rate-limited master-key sessions invalidated on key rotation, structured audit logs, and non-root containers
 - Durable **PostgreSQL** storage (`AyeSQL` compiled SQL with startup hydration for deployments, credentials, auth, budgets, and routing settings), protected Prometheus `/metrics` & OpenAPI/Swagger UI, W3C `traceparent` tracing, and multi-node `podman-compose` / `docker compose` local dev
+
+### Set the admin master key
+
+`WARN_MASTER_KEY` is the secret you enter to sign in to the Admin UI. Generate a random key once and export it before starting WARN:
+
+```sh
+export WARN_MASTER_KEY="$(openssl rand -hex 32)"
+make run
+```
+
+For containers, run `make up` instead from the same shell. Open <http://localhost:4001> and enter the key in the **Master Key** field. Store it in a secret manager and use virtual keys for routine API clients. Production requires a master key; leaving it unset allows unauthenticated access in local dev mode only.

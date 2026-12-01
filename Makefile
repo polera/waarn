@@ -1,10 +1,17 @@
 CONTAINER_TOOL ?= podman
 COMPOSE_TOOL ?= podman-compose
 
-.PHONY: deps compile test format format-check audit check migrate run build-image up down site-build site-serve clean
+.PHONY: bootstrap deps compile test format format-check audit check migrate run build-image up down site-build site-serve clean
 
 deps:
 	mix deps.get
+
+bootstrap:
+	mix local.hex --force --if-missing
+	mix local.rebar --force --if-missing
+	$(MAKE) deps
+	$(MAKE) compile
+	@echo 'Run make run for local development, or make up for the container stack with Postgres and Valkey.'
 
 compile:
 	mix compile --warnings-as-errors

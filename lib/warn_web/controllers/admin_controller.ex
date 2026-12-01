@@ -324,6 +324,9 @@ defmodule WarnWeb.AdminController do
   defp render_error(conn, :invalid_email), do: bad_request(conn, "valid email is required")
   defp render_error(conn, :invalid_budget), do: bad_request(conn, "budget must be non-negative")
 
+  defp render_error(conn, :invalid_role),
+    do: bad_request(conn, "role must be member, org_admin, or global_admin")
+
   defp render_error(conn, :invalid_limit),
     do: bad_request(conn, "rate limit must be non-negative")
 

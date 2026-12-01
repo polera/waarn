@@ -300,11 +300,17 @@ defmodule WarnWeb.AccessLive do
                 </option>
               <% end %>
             </select>
-            <label>Role</label>
-            <select name="role">
-              <option value="member" selected={(@editing_user && @editing_user.role) != "admin"}>member</option>
-              <option value="admin" selected={(@editing_user && @editing_user.role) == "admin"}>admin</option>
+            <label for="user-role">Role</label>
+            <select id="user-role" name="role" aria-describedby="user-role-help">
+              <%= for {role, label} <- user_roles() do %>
+                <option value={role} selected={role == ((@editing_user && @editing_user.role) || "member")}>
+                  <%= label %>
+                </option>
+              <% end %>
             </select>
+            <small id="user-role-help" class="muted">
+              Org admins need a team assigned to an organization to view its spend. Global admins can view spend across all organizations.
+            </small>
             <label>Max Budget (USD)</label>
             <input
               name="max_budget_usd"
@@ -455,11 +461,20 @@ defmodule WarnWeb.AccessLive do
     )
   end
 
+  defp user_roles do
+    [
+      {"member", "Member"},
+      {"org_admin", "Organization Admin"},
+      {"global_admin", "Global Admin"}
+    ]
+  end
+
   defp format_budget(nil), do: "∞"
   defp format_budget(val), do: "$" <> :erlang.float_to_binary(val * 1.0, decimals: 2)
 
   defp format_error(:duplicate_email), do: "User with this email already exists"
   defp format_error(:invalid_email), do: "Valid email is required"
+  defp format_error(:invalid_role), do: "Select a valid role"
   defp format_error(:invalid_budget), do: "Budget must be non-negative"
   defp format_error(:invalid_limit), do: "Rate limit must be non-negative"
   defp format_error(_), do: "Unable to save record"

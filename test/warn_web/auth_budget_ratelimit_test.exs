@@ -69,6 +69,7 @@ defmodule WarnWeb.AuthBudgetRateLimitTest do
 
     user = json_response(user_conn, 200)
     assert user["email"] == "dev@acme.test"
+    assert user["role"] == "member"
 
     gen_conn =
       build_conn()
@@ -137,9 +138,24 @@ defmodule WarnWeb.AuthBudgetRateLimitTest do
     upd_user =
       build_conn()
       |> put_req_header("authorization", "Bearer sk-master-secret")
-      |> post("/user/update", %{"id" => user["id"], "role" => "admin"})
+      |> post("/user/update", %{"id" => user["id"], "role" => "org_admin"})
 
-    assert json_response(upd_user, 200)["role"] == "admin"
+    assert json_response(upd_user, 200)["role"] == "org_admin"
+
+    for {path, params} <- [
+          {"/user/new", %{"email" => "legacy@acme.test"}},
+          {"/user/update", %{"id" => user["id"]}}
+        ] do
+      rejected_role =
+        build_conn()
+        |> put_req_header("authorization", "Bearer sk-master-secret")
+        |> post(path, Map.put(params, "role", "admin"))
+
+      assert json_response(rejected_role, 400)["error"]["message"] ==
+               "role must be member, org_admin, or global_admin"
+    end
+
+    assert [%{role: "org_admin"}] = Auth.list_users()
 
     del_user =
       build_conn()

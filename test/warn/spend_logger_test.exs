@@ -208,6 +208,25 @@ defmodule Warn.SpendLoggerTest do
     assert entry.agent_version == "2.1.0"
     assert SpendFilters.format_timestamp(entry.inserted_at) == "2026-11-27 05:10:00"
 
+    assert {:ok,
+            [
+              %{
+                user_id: user_id,
+                user_email: "pg-alice@example.com",
+                date: ~D[2026-11-27],
+                model: "gemini4-neon",
+                requests: 1,
+                tokens: 15,
+                spend_usd: 0.001
+              }
+            ]} =
+             SpendLogger.daily_by_user(%{alice.id => alice.email}, ~D[2026-11-27], ~D[2026-11-27])
+
+    assert user_id == alice.id
+
+    assert {:ok, []} =
+             SpendLogger.daily_by_user(%{bob.id => bob.email}, ~D[2026-11-27], ~D[2026-11-27])
+
     Auth.reset()
     assert :ok = Auth.hydrate_from_repo()
     users = Auth.list_users()

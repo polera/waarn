@@ -23,4 +23,15 @@ make site-build
 
 Production (`MIX_ENV=prod`) fails closed on boot unless `SECRET_KEY_BASE` (>= 64 bytes), `WARN_ENCRYPTION_KEY`, and `WARN_MASTER_KEY` are set (local `compose.yaml` opts in via `WARN_ALLOW_INSECURE_DEV=true`). Optional hardening flags: `WARN_ALLOWED_ORIGINS`, `SESSION_COOKIE_SECURE`, `FORCE_SSL`, `DATABASE_SSL`, `VALKEY_SSL`, `OPS_METRICS_TOKEN`, `WARN_SECRETS_DIR`.
 
+### Set the admin master key
+
+`WARN_MASTER_KEY` is the secret you enter to sign in to the Admin UI. Generate a random key once and export it before starting WARN:
+
+```sh
+export WARN_MASTER_KEY="$(openssl rand -hex 32)"
+make run
+```
+
+For containers, run `make up` instead from the same shell. Open <http://localhost:4001> and enter the key in the **Master Key** field. Store it in a secret manager, reuse it across restarts and on every node in the same cluster, and use virtual keys for routine API clients. Never commit the master key. Leaving it unset allows unauthenticated access in local dev mode only.
+
 Configuration lives in `warn.yaml` (sample OpenCode client config in `opencode.jsonc`). API reference is generated at `http://localhost:4001/swaggerui`.

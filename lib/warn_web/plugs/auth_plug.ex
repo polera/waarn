@@ -11,6 +11,7 @@ defmodule WarnWeb.Plugs.AuthPlug do
 
     case mode do
       :admin -> handle_admin(conn, token)
+      :report -> handle_report(conn, token)
       :proxy -> handle_proxy(conn, token)
     end
   end
@@ -25,6 +26,22 @@ defmodule WarnWeb.Plugs.AuthPlug do
 
       {:error, _} ->
         halt_json(conn, 401, "authentication_error", "invalid or missing master key")
+    end
+  end
+
+  defp handle_report(conn, token) do
+    with true <- Warn.StateSync.ready?(),
+         {:ok, principal} <- Auth.authenticate(token) do
+      assign(conn, :warn_principal, principal)
+    else
+      false ->
+        halt_json(conn, 503, "service_unavailable", "cluster state is unavailable")
+
+      {:error, :key_sync_unavailable} ->
+        halt_json(conn, 503, "service_unavailable", "virtual key state is unavailable")
+
+      {:error, _} ->
+        halt_json(conn, 401, "authentication_error", "invalid or missing api key")
     end
   end
 

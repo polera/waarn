@@ -74,6 +74,70 @@ defmodule Warn.SpendLogger do
     end
   end
 
+  def daily_by_user(users, _from, _to) when map_size(users) == 0, do: {:ok, []}
+
+  def daily_by_user(users, from, to) do
+    result =
+      if Process.whereis(Warn.Repo) do
+        flush_now()
+
+        SpendLogs.summarize_daily_by_user(
+          user_ids: Enum.map(Map.keys(users), &Ecto.UUID.dump!/1),
+          from_date: from,
+          to_date: to
+        )
+      else
+        {:ok, daily_by_user_ets(users, from, to)}
+      end
+
+    with {:ok, rows} <- result do
+      {:ok,
+       rows
+       |> Enum.map(fn row ->
+         row = normalize_db_row(row)
+
+         Map.merge(row, %{
+           user_email: Map.fetch!(users, row.user_id),
+           spend_usd: Float.round(to_float(row.spend_usd), 8)
+         })
+       end)
+       |> Enum.sort_by(&{Date.to_iso8601(&1.date), &1.user_email, &1.model})}
+    end
+  end
+
+  defp daily_by_user_ets(users, from, to) do
+    @table
+    |> :ets.tab2list()
+    |> Enum.reduce(%{}, fn {_seq, entry}, rows ->
+      date =
+        entry.inserted_at
+        |> DateTime.to_unix(:microsecond)
+        |> DateTime.from_unix!(:microsecond)
+        |> DateTime.to_date()
+
+      if Map.has_key?(users, entry[:user_id]) and Date.compare(date, from) != :lt and
+           Date.compare(date, to) != :gt do
+        key = {date, entry.user_id, entry.model_name}
+
+        Map.update(rows, key, {1, entry.total_tokens, entry.spend_usd}, fn {count, tokens, spend} ->
+          {count + 1, tokens + entry.total_tokens, spend + entry.spend_usd}
+        end)
+      else
+        rows
+      end
+    end)
+    |> Enum.map(fn {{date, user_id, model}, {requests, tokens, spend}} ->
+      %{
+        date: date,
+        user_id: user_id,
+        model: model,
+        requests: requests,
+        tokens: tokens,
+        spend_usd: spend
+      }
+    end)
+  end
+
   def flush_now do
     if Process.whereis(__MODULE__) != nil do
       GenServer.call(__MODULE__, :flush_now)

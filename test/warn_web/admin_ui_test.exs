@@ -257,6 +257,8 @@ defmodule WarnWeb.AdminUITest do
   test "supports full CRUD for orgs, teams, and users in AccessLive", %{conn: conn} do
     {:ok, view, _html} = live(conn, "/access")
 
+    refute has_element?(view, "#user-role option[value='admin']")
+
     view
     |> form("form[phx-submit='create_org']", %{"name" => "Acme", "max_budget_usd" => "100"})
     |> render_submit()
@@ -310,30 +312,40 @@ defmodule WarnWeb.AdminUITest do
     |> form("form[phx-submit='create_user']", %{
       "email" => "eng@acme.test",
       "team_id" => team.id,
-      "role" => "member",
+      "role" => "org_admin",
       "max_budget_usd" => "20"
     })
     |> render_submit()
 
     [user] = Auth.list_users()
+    assert user.role == "org_admin"
+    assert user.team_id == team.id
 
     view
     |> element("button[phx-click='edit_user'][phx-value-id='#{user.id}']")
     |> render_click()
+
+    assert has_element?(view, "#user-role option[value='org_admin'][selected]")
 
     updated_user_html =
       view
       |> form("form[phx-submit='update_user']", %{
         "email" => "lead@acme.test",
         "team_id" => team.id,
-        "role" => "admin",
+        "role" => "global_admin",
         "max_budget_usd" => "75"
       })
       |> render_submit()
 
     assert updated_user_html =~ "lead@acme.test"
-    assert Auth.get_user(user.id).role == "admin"
+    assert Auth.get_user(user.id).role == "global_admin"
     assert Auth.get_user(user.id).max_budget_usd == 75.0
+
+    view
+    |> element("button[phx-click='edit_user'][phx-value-id='#{user.id}']")
+    |> render_click()
+
+    assert has_element?(view, "#user-role option[value='global_admin'][selected]")
 
     view
     |> element("button[phx-click='delete_user'][phx-value-id='#{user.id}']")

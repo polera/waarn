@@ -35,6 +35,16 @@ defmodule WarnWeb.Router do
     post "/rerank", MediaController, :rerank
   end
 
+  pipeline :report_auth do
+    plug WarnWeb.Plugs.AuthPlug, mode: :report
+  end
+
+  scope "/", WarnWeb do
+    pipe_through [:api, :report_auth]
+
+    get "/spend/report", SpendReportController, :index
+  end
+
   scope "/", WarnWeb do
     pipe_through [:api, :admin_auth]
 

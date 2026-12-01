@@ -142,3 +142,17 @@ WHERE (CAST(:unassigned_only AS boolean) = false OR user_id IS NULL)
   AND (CAST(:to_ts AS timestamptz) IS NULL OR inserted_at <= (CAST(:to_ts AS timestamptz) AT TIME ZONE 'UTC'))
 GROUP BY model_name
 ORDER BY spend_usd DESC, requests DESC, model_name ASC;
+
+-- name: summarize_daily_by_user
+SELECT
+  user_id,
+  CAST(inserted_at AS date) AS date,
+  model_name AS model,
+  COUNT(*)::bigint AS requests,
+  SUM(total_tokens)::bigint AS tokens,
+  SUM(spend_usd) AS spend_usd
+FROM spend_logs
+WHERE user_id = ANY(CAST(:user_ids AS uuid[]))
+  AND inserted_at >= CAST(:from_date AS date)
+  AND inserted_at < CAST(:to_date AS date) + INTERVAL '1 day'
+GROUP BY user_id, CAST(inserted_at AS date), model_name;
