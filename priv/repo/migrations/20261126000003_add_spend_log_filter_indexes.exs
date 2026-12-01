@@ -1,4 +1,4 @@
-defmodule Warn.Repo.Migrations.AddSpendLogFilterIndexes do
+defmodule Waarn.Repo.Migrations.AddSpendLogFilterIndexes do
   use Ecto.Migration
 
   def change do

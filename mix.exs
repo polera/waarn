@@ -1,9 +1,9 @@
-defmodule Warn.MixProject do
+defmodule Waarn.MixProject do
   use Mix.Project
 
   def project do
     [
-      app: :warn,
+      app: :waarn,
       version: "0.1.0",
       elixir: "~> 1.17",
       elixirc_paths: elixirc_paths(Mix.env()),
@@ -15,7 +15,7 @@ defmodule Warn.MixProject do
 
   def application do
     [
-      mod: {Warn.Application, []},
+      mod: {Waarn.Application, []},
       extra_applications: [:logger, :runtime_tools]
     ]
   end

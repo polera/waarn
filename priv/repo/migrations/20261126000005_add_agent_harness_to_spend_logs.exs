@@ -1,4 +1,4 @@
-defmodule Warn.Repo.Migrations.AddAgentHarnessToSpendLogs do
+defmodule Waarn.Repo.Migrations.AddAgentHarnessToSpendLogs do
   use Ecto.Migration
 
   def change do

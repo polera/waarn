@@ -1,4 +1,4 @@
-defmodule Warn.Repo.Migrations.CreateKeySnapshotManifest do
+defmodule Waarn.Repo.Migrations.CreateKeySnapshotManifest do
   use Ecto.Migration
 
   def change do

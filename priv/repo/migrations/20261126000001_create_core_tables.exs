@@ -1,4 +1,4 @@
-defmodule Warn.Repo.Migrations.CreateCoreTables do
+defmodule Waarn.Repo.Migrations.CreateCoreTables do
   use Ecto.Migration
 
   def change do

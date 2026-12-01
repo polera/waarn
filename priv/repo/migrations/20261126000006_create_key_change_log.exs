@@ -1,4 +1,4 @@
-defmodule Warn.Repo.Migrations.CreateKeyChangeLog do
+defmodule Waarn.Repo.Migrations.CreateKeyChangeLog do
   use Ecto.Migration
 
   def up do

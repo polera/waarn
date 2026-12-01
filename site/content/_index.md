@@ -1,5 +1,5 @@
 ---
-title: "warn"
+title: "waarn"
 ---
 
 ## Unified API (`:4000`)
@@ -26,10 +26,10 @@ Route OpenAI-compatible traffic across **OpenAI**, **GCP Vertex AI**, **Anthropi
 
 ### Set the admin master key
 
-`WARN_MASTER_KEY` is the secret you enter to sign in to the Admin UI. Generate a random key once and export it before starting WARN:
+`WAARN_MASTER_KEY` is the secret you enter to sign in to the Admin UI. Generate a random key once and export it before starting WAARN:
 
 ```sh
-export WARN_MASTER_KEY="$(openssl rand -hex 32)"
+export WAARN_MASTER_KEY="$(openssl rand -hex 32)"
 make run
 ```
 

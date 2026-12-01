@@ -1,4 +1,4 @@
-defmodule Warn.Repo.Migrations.CreateProviderCredentials do
+defmodule Waarn.Repo.Migrations.CreateProviderCredentials do
   use Ecto.Migration
 
   def change do

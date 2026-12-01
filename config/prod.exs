@@ -1,4 +1,4 @@
 import Config
 
-config :warn, WarnWeb.Endpoint, server: true
-config :warn, WarnWeb.OpsEndpoint, server: true
+config :waarn, WaarnWeb.Endpoint, server: true
+config :waarn, WaarnWeb.OpsEndpoint, server: true

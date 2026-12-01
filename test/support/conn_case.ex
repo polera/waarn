@@ -1,13 +1,13 @@
-defmodule WarnWeb.ConnCase do
+defmodule WaarnWeb.ConnCase do
   use ExUnit.CaseTemplate
 
   using do
     quote do
-      @endpoint WarnWeb.Endpoint
+      @endpoint WaarnWeb.Endpoint
 
       import Plug.Conn
       import Phoenix.ConnTest
-      import WarnWeb.ConnCase, only: [authed_conn: 1]
+      import WaarnWeb.ConnCase, only: [authed_conn: 1]
     end
   end
 

@@ -1,4 +1,4 @@
-defmodule Warn.Repo.Migrations.CreateClusterStateHeads do
+defmodule Waarn.Repo.Migrations.CreateClusterStateHeads do
   use Ecto.Migration
 
   @tables [

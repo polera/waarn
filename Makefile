@@ -38,7 +38,7 @@ run:
 	mix run --no-halt
 
 build-image:
-	$(CONTAINER_TOOL) build -t warn:local .
+	$(CONTAINER_TOOL) build -t waarn:local .
 
 up:
 	mkdir -p .data/postgres

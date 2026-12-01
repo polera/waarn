@@ -5,7 +5,7 @@
   with_code: false,
   ignore: ["Config.HTTPS"],
   ignore_files: [],
-  router: "lib/warn_web/ops_router.ex",
+  router: "lib/waarn_web/ops_router.ex",
   exit: "Medium",
   format: "txt",
   threshold: "medium"

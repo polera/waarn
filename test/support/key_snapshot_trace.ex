@@ -1,7 +1,7 @@
-defmodule Warn.KeySnapshotTrace do
+defmodule Waarn.KeySnapshotTrace do
   use GenServer
 
-  alias Warn.{KeySnapshotManifest, KeySnapshotPeers}
+  alias Waarn.{KeySnapshotManifest, KeySnapshotPeers}
 
   def start do
     GenServer.start(__MODULE__, :ok, name: __MODULE__)

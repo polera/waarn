@@ -1,4 +1,4 @@
-defmodule Warn.Repo.Migrations.CreateRoutingSettings do
+defmodule Waarn.Repo.Migrations.CreateRoutingSettings do
   use Ecto.Migration
 
   def change do

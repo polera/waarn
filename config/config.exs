@@ -1,27 +1,27 @@
 import Config
 
-config :warn,
-  ecto_repos: [Warn.Repo],
+config :waarn,
+  ecto_repos: [Waarn.Repo],
   start_repo: false,
-  config_path: "warn.yaml"
+  config_path: "waarn.yaml"
 
-config :warn, WarnWeb.Endpoint,
+config :waarn, WaarnWeb.Endpoint,
   url: [host: "localhost"],
   adapter: Bandit.PhoenixAdapter,
   render_errors: [
-    formats: [json: WarnWeb.ErrorJSON],
+    formats: [json: WaarnWeb.ErrorJSON],
     layout: false
   ],
-  pubsub_server: Warn.PubSub
+  pubsub_server: Waarn.PubSub
 
-config :warn, WarnWeb.OpsEndpoint,
+config :waarn, WaarnWeb.OpsEndpoint,
   url: [host: "localhost"],
   adapter: Bandit.PhoenixAdapter,
   render_errors: [
-    formats: [json: WarnWeb.ErrorJSON],
+    formats: [json: WaarnWeb.ErrorJSON],
     layout: false
   ],
-  pubsub_server: Warn.PubSub
+  pubsub_server: Waarn.PubSub
 
 config :phoenix, :json_library, Jason
 

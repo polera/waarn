@@ -1,4 +1,4 @@
-defmodule Warn.Repo.Migrations.MigrateLegacyAdminRole do
+defmodule Waarn.Repo.Migrations.MigrateLegacyAdminRole do
   use Ecto.Migration
 
   def change do

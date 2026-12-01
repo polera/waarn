@@ -37,14 +37,14 @@ ENV MIX_ENV=prod
 
 WORKDIR /app
 
-RUN groupadd --system warn && \
-    useradd --system --gid warn --home /app --shell /usr/sbin/nologin warn
+RUN groupadd --system waarn && \
+    useradd --system --gid waarn --home /app --shell /usr/sbin/nologin waarn
 
-COPY --from=builder --chown=warn:warn /app/_build/prod/rel/warn ./
-COPY --chown=warn:warn warn.yaml ./warn.yaml
+COPY --from=builder --chown=waarn:waarn /app/_build/prod/rel/waarn ./
+COPY --chown=waarn:waarn waarn.yaml ./waarn.yaml
 
-USER warn
+USER waarn
 
 EXPOSE 4000 4001
 
-CMD ["/app/bin/warn", "start"]
+CMD ["/app/bin/waarn", "start"]
