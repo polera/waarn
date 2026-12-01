@@ -1,14 +1,17 @@
 defmodule WarnWeb.CacheGuardrailTraceTest do
   use WarnWeb.ConnCase, async: false
 
-  alias Warn.{Cache, Config}
+  alias Warn.{Auth, Cache, Config}
 
   setup do
+    Auth.reset()
     Cache.reset()
     Config.put_cache_settings(%{enabled: false, ttl_seconds: 300})
     Config.put_guardrails([])
+    {:ok, %{key: api_key}} = Auth.generate_key()
 
     on_exit(fn ->
+      Auth.reset()
       Cache.reset()
       Config.put_cache_settings(%{enabled: false, ttl_seconds: 300})
       Config.put_guardrails([])
@@ -27,10 +30,13 @@ defmodule WarnWeb.CacheGuardrailTraceTest do
       }
     ])
 
-    {:ok, bypass: bypass}
+    {:ok, bypass: bypass, api_key: api_key}
   end
 
-  test "caches identical chat completions and honors Cache-Control: no-cache", %{bypass: bypass} do
+  test "caches identical chat completions and honors Cache-Control: no-cache", %{
+    bypass: bypass,
+    api_key: api_key
+  } do
     Config.put_cache_settings(%{enabled: true, ttl_seconds: 60})
 
     Bypass.expect_once(bypass, "POST", "/v1/chat/completions", fn upstream ->
@@ -55,11 +61,11 @@ defmodule WarnWeb.CacheGuardrailTraceTest do
       "messages" => [%{"role" => "user", "content" => "hello"}]
     }
 
-    first = post(build_conn(), "/v1/chat/completions", payload)
+    first = post(authed_conn(api_key), "/v1/chat/completions", payload)
     assert first.status == 200
     assert get_resp_header(first, "x-warn-cache") == ["MISS"]
 
-    second = post(build_conn(), "/v1/chat/completions", payload)
+    second = post(authed_conn(api_key), "/v1/chat/completions", payload)
     assert second.status == 200
     assert get_resp_header(second, "x-warn-cache") == ["HIT"]
     assert json_response(second, 200)["id"] == "chatcmpl-cached"
@@ -81,7 +87,7 @@ defmodule WarnWeb.CacheGuardrailTraceTest do
     end)
 
     bypassed =
-      build_conn()
+      authed_conn(api_key)
       |> put_req_header("cache-control", "no-cache")
       |> post("/v1/chat/completions", payload)
 
@@ -92,11 +98,11 @@ defmodule WarnWeb.CacheGuardrailTraceTest do
     assert metrics.resp_body =~ "warn_tokens_total"
   end
 
-  test "MaxTokens guardrail blocks oversized requests before upstream call" do
+  test "MaxTokens guardrail blocks oversized requests before upstream call", %{api_key: api_key} do
     Config.put_guardrails([%{type: :max_tokens, max_tokens_limit: 100}])
 
     resp =
-      post(build_conn(), "/v1/chat/completions", %{
+      post(authed_conn(api_key), "/v1/chat/completions", %{
         "model" => "gpt-4o-mini",
         "max_tokens" => 500,
         "messages" => [%{"role" => "user", "content" => "hi"}]
@@ -108,7 +114,10 @@ defmodule WarnWeb.CacheGuardrailTraceTest do
     assert metrics.resp_body =~ "warn_guardrail_blocked_count"
   end
 
-  test "PIIRedaction guardrail redacts input and output PII", %{bypass: bypass} do
+  test "PIIRedaction guardrail redacts input and output PII", %{
+    bypass: bypass,
+    api_key: api_key
+  } do
     Config.put_guardrails([%{type: :pii_redaction, redact_input: true, redact_output: true}])
 
     Bypass.expect_once(bypass, "POST", "/v1/chat/completions", fn upstream ->
@@ -140,7 +149,7 @@ defmodule WarnWeb.CacheGuardrailTraceTest do
     end)
 
     resp =
-      post(build_conn(), "/v1/chat/completions", %{
+      post(authed_conn(api_key), "/v1/chat/completions", %{
         "model" => "gpt-4o-mini",
         "messages" => [
           %{"role" => "user", "content" => "Contact jane@doe.com or SSN 123-45-6789"}

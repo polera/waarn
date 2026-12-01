@@ -7,7 +7,13 @@ defmodule WarnWeb.ConnCase do
 
       import Plug.Conn
       import Phoenix.ConnTest
+      import WarnWeb.ConnCase, only: [authed_conn: 1]
     end
+  end
+
+  def authed_conn(api_key) when is_binary(api_key) do
+    Phoenix.ConnTest.build_conn()
+    |> Plug.Conn.put_req_header("authorization", "Bearer #{api_key}")
   end
 
   setup do

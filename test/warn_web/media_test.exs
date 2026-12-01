@@ -1,7 +1,12 @@
 defmodule WarnWeb.MediaTest do
   use WarnWeb.ConnCase, async: false
 
-  setup do
+  setup %{conn: conn} do
+    Warn.Auth.reset()
+    {:ok, %{key: api_key}} = Warn.Auth.generate_key()
+
+    on_exit(fn -> Warn.Auth.reset() end)
+
     bypass = Bypass.open()
 
     Warn.Config.put_models([
@@ -33,7 +38,10 @@ defmodule WarnWeb.MediaTest do
       }
     ])
 
-    {:ok, bypass: bypass}
+    {:ok,
+     conn: put_req_header(conn, "authorization", "Bearer #{api_key}"),
+     api_key: api_key,
+     bypass: bypass}
   end
 
   test "POST /v1/images/generations routes to Vertex Imagen and maps b64_json", %{
@@ -118,6 +126,7 @@ defmodule WarnWeb.MediaTest do
 
   test "POST /v1/rerank forwards rerank request and rejects unsupported provider cleanly", %{
     conn: conn,
+    api_key: api_key,
     bypass: bypass
   } do
     Bypass.expect_once(bypass, "POST", "/v1/rerank", fn upstream ->
@@ -141,7 +150,7 @@ defmodule WarnWeb.MediaTest do
            }
 
     unsupported =
-      post(build_conn(), "/v1/rerank", %{
+      post(authed_conn(api_key), "/v1/rerank", %{
         "model" => "claude-only",
         "query" => "elixir",
         "documents" => ["beam"]

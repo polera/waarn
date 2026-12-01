@@ -1,21 +1,25 @@
 defmodule Warn.CredentialsTest do
   use WarnWeb.ConnCase, async: false
 
-  alias Warn.{Config, Credentials}
+  alias Warn.{Auth, Config, Credentials}
 
   setup do
+    Auth.reset()
     Credentials.reset()
     Config.put_classifier_settings(%{enabled: false, routes: %{}})
+    {:ok, %{key: api_key}} = Auth.generate_key()
 
     on_exit(fn ->
+      Auth.reset()
       Credentials.reset()
       Config.put_classifier_settings(%{enabled: false, routes: %{}})
     end)
 
-    :ok
+    {:ok, api_key: api_key}
   end
 
-  test "stores masked credentials via admin API and injects them into provider requests at runtime" do
+  test "stores masked credentials via admin API and injects them into provider requests at runtime",
+       %{api_key: api_key} do
     bypass = Bypass.open()
 
     Config.put_models([
@@ -65,7 +69,7 @@ defmodule Warn.CredentialsTest do
     end)
 
     resp =
-      post(build_conn(), "/v1/chat/completions", %{
+      post(authed_conn(api_key), "/v1/chat/completions", %{
         "model" => "db-gpt",
         "messages" => [%{"role" => "user", "content" => "hi"}]
       })

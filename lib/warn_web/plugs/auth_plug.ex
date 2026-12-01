@@ -29,43 +29,38 @@ defmodule WarnWeb.Plugs.AuthPlug do
   end
 
   defp handle_proxy(conn, token) do
-    cond do
-      not Warn.StateSync.ready?() ->
-        halt_json(conn, 503, "service_unavailable", "cluster state is unavailable")
+    if not Warn.StateSync.ready?() do
+      halt_json(conn, 503, "service_unavailable", "cluster state is unavailable")
+    else
+      with {:ok, principal} <- Auth.authenticate(token),
+           :ok <- maybe_authorize_model(principal, conn.params["model"]),
+           :ok <- Budget.check_budget(principal),
+           :ok <- RateLimit.check_limits(principal) do
+        assign(conn, :warn_principal, principal)
+      else
+        {:error, :missing_api_key} ->
+          halt_json(conn, 401, "authentication_error", "missing api key")
 
-      is_nil(token) and not Auth.auth_required?() ->
-        assign(conn, :warn_principal, nil)
+        {:error, :key_sync_unavailable} ->
+          halt_json(conn, 503, "service_unavailable", "virtual key state is unavailable")
 
-      true ->
-        with {:ok, principal} <- Auth.authenticate(token),
-             :ok <- maybe_authorize_model(principal, conn.params["model"]),
-             :ok <- Budget.check_budget(principal),
-             :ok <- RateLimit.check_limits(principal) do
-          assign(conn, :warn_principal, principal)
-        else
-          {:error, :missing_api_key} ->
-            halt_json(conn, 401, "authentication_error", "missing api key")
+        {:error, :invalid_api_key} ->
+          halt_json(conn, 401, "authentication_error", "invalid api key")
 
-          {:error, :key_sync_unavailable} ->
-            halt_json(conn, 503, "service_unavailable", "virtual key state is unavailable")
+        {:error, :api_key_expired} ->
+          halt_json(conn, 401, "authentication_error", "api key expired")
 
-          {:error, :invalid_api_key} ->
-            halt_json(conn, 401, "authentication_error", "invalid api key")
+        {:error, :model_not_allowed} ->
+          halt_json(conn, 403, "permission_error", "model not allowed for this api key")
 
-          {:error, :api_key_expired} ->
-            halt_json(conn, 401, "authentication_error", "api key expired")
+        {:error, :budget_exceeded} ->
+          halt_json(conn, 429, "budget_exceeded", "budget limit exceeded")
 
-          {:error, :model_not_allowed} ->
-            halt_json(conn, 403, "permission_error", "model not allowed for this api key")
-
-          {:error, :budget_exceeded} ->
-            halt_json(conn, 429, "budget_exceeded", "budget limit exceeded")
-
-          {:error, {:rate_limited, limit_type, retry_after}} ->
-            conn
-            |> put_resp_header("retry-after", Integer.to_string(retry_after))
-            |> halt_json(429, "rate_limit_error", "#{limit_type} rate limit exceeded")
-        end
+        {:error, {:rate_limited, limit_type, retry_after}} ->
+          conn
+          |> put_resp_header("retry-after", Integer.to_string(retry_after))
+          |> halt_json(429, "rate_limit_error", "#{limit_type} rate limit exceeded")
+      end
     end
   end
 

@@ -1,4 +1,4 @@
 baseURL = "https://warn.ipx.dev/"
 languageCode = "en-us"
-title = "warn — Workflow-Aware Routing Nexus"
+title = "warn — Workflow-Aware Routing Network"
 disableKinds = ["taxonomy", "term", "RSS", "sitemap"]

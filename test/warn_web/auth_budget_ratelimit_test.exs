@@ -323,4 +323,39 @@ defmodule WarnWeb.AuthBudgetRateLimitTest do
     assert entry.api_key_id == key_id
     assert %DateTime{} = entry.inserted_at
   end
+
+  test "rejects proxy requests without a valid API key even in open dev mode" do
+    Auth.put_master_key(nil)
+    Application.put_env(:warn, :allow_open_dev_mode, true)
+    refute Auth.auth_required?()
+
+    missing = get(build_conn(), "/v1/models")
+
+    assert %{"error" => %{"type" => "authentication_error", "message" => "missing api key"}} =
+             json_response(missing, 401)
+
+    invalid =
+      build_conn()
+      |> put_req_header("authorization", "Bearer sk-invalid")
+      |> get("/v1/models")
+
+    assert %{"error" => %{"type" => "authentication_error", "message" => "invalid api key"}} =
+             json_response(invalid, 401)
+
+    {:ok, %{key: vkey}} = Auth.generate_key()
+
+    bearer_ok =
+      build_conn()
+      |> put_req_header("authorization", "Bearer #{vkey}")
+      |> get("/v1/models")
+
+    assert bearer_ok.status == 200
+
+    header_ok =
+      build_conn()
+      |> put_req_header("x-api-key", vkey)
+      |> get("/v1/models")
+
+    assert header_ok.status == 200
+  end
 end

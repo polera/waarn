@@ -1,7 +1,12 @@
 defmodule WarnWeb.GatewayTest do
   use WarnWeb.ConnCase, async: false
 
-  setup do
+  setup %{conn: conn} do
+    Warn.Auth.reset()
+    {:ok, %{key: api_key}} = Warn.Auth.generate_key()
+
+    on_exit(fn -> Warn.Auth.reset() end)
+
     bypass = Bypass.open()
 
     Warn.Config.put_models([
@@ -25,7 +30,7 @@ defmodule WarnWeb.GatewayTest do
       }
     ])
 
-    {:ok, bypass: bypass}
+    {:ok, conn: put_req_header(conn, "authorization", "Bearer #{api_key}"), bypass: bypass}
   end
 
   test "GET /health returns ok", %{conn: conn} do
