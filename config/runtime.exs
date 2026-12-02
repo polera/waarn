@@ -119,6 +119,8 @@ if config_env() != :test do
     session_cookie_secure: session_cookie_secure,
     session_signing_salt: session_signing_salt,
     secrets_dir: System.get_env("WAARN_SECRETS_DIR") || "/secrets",
+    aws_iam_auth: System.get_env("WAARN_AWS_IAM_AUTH") == "true",
+    gcp_wif_auth: System.get_env("WAARN_GCP_WIF_AUTH") == "true",
     ops_metrics_token: System.get_env("OPS_METRICS_TOKEN"),
     valkey_ssl: System.get_env("VALKEY_SSL") == "true",
     valkey_password: System.get_env("VALKEY_PASSWORD")

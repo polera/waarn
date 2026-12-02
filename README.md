@@ -19,6 +19,7 @@ OpenAI-compatible AI Gateway written in Elixir/OTP with multi-provider routing (
 
 ```sh
 make deps
+make deps-update
 make audit
 make check
 make run
@@ -26,6 +27,8 @@ make up
 make down
 make site-build
 ```
+
+Hex 2.6 or newer is required. Run `mix local.hex --force` to upgrade, or use `make bootstrap` to set up local development. Hex waits seven days after publication before selecting new releases during dependency resolution. Installs from `mix.lock` are unaffected, and Hex can skip the wait when a locked dependency has a security advisory. Run `mix hex.config cooldown` to check the setting.
 
 ## Kubernetes
 

@@ -3,6 +3,7 @@ defmodule Waarn.Provider.Vertex do
 
   require Logger
 
+  alias Waarn.CloudAuth.GcpTokenCache
   alias Waarn.Security
 
   @cloud_platform_scope "https://www.googleapis.com/auth/cloud-platform"
@@ -495,8 +496,16 @@ defmodule Waarn.Provider.Vertex do
   defp decode_tool_args(_), do: %{}
 
   defp vertex_url(deployment, action) do
-    project_id = deployment[:project_id]
-    location = deployment[:location] || "us-central1"
+    project_id =
+      blank_to_nil(deployment[:project_id]) ||
+        blank_to_nil(System.get_env("VERTEX_PROJECT_ID")) ||
+        blank_to_nil(System.get_env("GOOGLE_CLOUD_PROJECT"))
+
+    location =
+      blank_to_nil(deployment[:location]) ||
+        blank_to_nil(System.get_env("VERTEX_LOCATION")) ||
+        "us-central1"
+
     model = deployment[:model]
 
     cond do
@@ -506,7 +515,7 @@ defmodule Waarn.Provider.Vertex do
         {:ok,
          "#{base}/v1/projects/#{project_id}/locations/#{location}/publishers/google/models/#{model}#{action}"}
 
-      is_nil(project_id) or project_id == "" ->
+      is_nil(project_id) ->
         {:error, {:config_error, "missing project_id for vertex deployment"}}
 
       true ->
@@ -528,12 +537,20 @@ defmodule Waarn.Provider.Vertex do
 
   defp fetch_access_token(%{credentials_file: path}) when is_binary(path) and path != "" do
     with {:ok, safe_path} <- Security.validate_credentials_path(path),
-         {:ok, raw} <- File.read(safe_path),
-         {:ok, creds} <- Jason.decode(raw),
-         {:ok, %{token: token}} <-
-           Goth.Token.fetch(%{source: {:service_account, creds, scopes: [@cloud_platform_scope]}}) do
+         {:ok, token} <-
+           GcpTokenCache.fetch({:credentials_file, safe_path}, fn ->
+             with {:ok, raw} <- File.read(safe_path),
+                  {:ok, creds} <- Jason.decode(raw),
+                  {:ok, source} <- credentials_source(creds) do
+               goth_fetch(source)
+             end
+           end) do
       {:ok, token}
     else
+      {:error, :gcp_wif_disabled} ->
+        {:error,
+         {:config_error, "gcp workload identity auth is disabled (set WAARN_GCP_WIF_AUTH=true)"}}
+
       {:error, reason} ->
         Logger.warning("vertex credentials error: #{inspect(reason)}")
         {:error, {:config_error, "vertex credentials unavailable or invalid"}}
@@ -541,15 +558,74 @@ defmodule Waarn.Provider.Vertex do
   end
 
   defp fetch_access_token(_deployment) do
-    case Goth.Token.fetch(%{source: {:default, scopes: [@cloud_platform_scope]}}) do
-      {:ok, %{token: token}} ->
-        {:ok, token}
+    if gcp_wif_auth_enabled?() do
+      case GcpTokenCache.fetch(:adc, fn ->
+             goth_fetch({:default, scopes: [@cloud_platform_scope]})
+           end) do
+        {:ok, token} ->
+          {:ok, token}
 
-      {:error, reason} ->
-        Logger.warning("vertex adc auth error: #{inspect(reason)}")
-        {:error, {:config_error, "vertex authentication failed"}}
+        {:error, reason} ->
+          Logger.warning("vertex adc auth error: #{inspect(reason)}")
+          {:error, {:config_error, "vertex authentication failed"}}
+      end
+    else
+      {:error,
+       {:config_error,
+        "missing credentials for vertex deployment (configure a credential or set WAARN_GCP_WIF_AUTH=true)"}}
     end
   end
+
+  defp credentials_source(
+         %{
+           "type" => "external_account",
+           "token_url" => token_url,
+           "audience" => audience,
+           "subject_token_type" => subject_token_type,
+           "credential_source" => credential_source
+         } = creds
+       )
+       when is_binary(token_url) and token_url != "" and is_binary(audience) and audience != "" and
+              is_binary(subject_token_type) and subject_token_type != "" and
+              is_map(credential_source) do
+    if gcp_wif_auth_enabled?() do
+      {:ok, {:workload_identity, creds, scopes: [@cloud_platform_scope]}}
+    else
+      {:error, :gcp_wif_disabled}
+    end
+  end
+
+  defp credentials_source(%{"private_key" => private_key, "client_email" => client_email} = creds)
+       when is_binary(private_key) and private_key != "" and is_binary(client_email) and
+              client_email != "" do
+    {:ok, {:service_account, creds, scopes: [@cloud_platform_scope]}}
+  end
+
+  defp credentials_source(%{"refresh_token" => refresh_token} = creds)
+       when is_binary(refresh_token) and refresh_token != "" do
+    {:ok, {:refresh_token, creds, []}}
+  end
+
+  defp credentials_source(_), do: {:error, :unsupported_credentials_format}
+
+  defp gcp_wif_auth_enabled? do
+    Application.get_env(:waarn, :gcp_wif_auth, false) == true
+  end
+
+  defp goth_fetch(source) do
+    Goth.Token.fetch(%{source: source})
+  rescue
+    e -> {:error, e}
+  end
+
+  defp blank_to_nil(val) when is_binary(val) do
+    case String.trim(val) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp blank_to_nil(_), do: nil
 
   defp req_options(deployment, token, extra) do
     custom_headers =

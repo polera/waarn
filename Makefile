@@ -3,13 +3,16 @@ COMPOSE_TOOL ?= podman-compose
 HELM ?= helm
 HELM_CHART := charts/waarn
 
-.PHONY: bootstrap deps compile test format format-check audit check migrate run build-image up down helm-deps helm-lint helm-test site-build site-serve clean
+.PHONY: bootstrap deps deps-update compile test format format-check audit check migrate run build-image up down helm-deps helm-lint helm-test site-build site-serve clean
 
 deps:
 	mix deps.get
 
+deps-update:
+	mix deps.update --all
+
 bootstrap:
-	mix local.hex --force --if-missing
+	@mix archive.check >/dev/null 2>&1 || mix local.hex --force
 	mix local.rebar --force --if-missing
 	$(MAKE) deps
 	$(MAKE) compile

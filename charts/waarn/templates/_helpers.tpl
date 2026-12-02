@@ -25,6 +25,14 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- default (printf "%s-secrets" .Release.Name) .Values.existingSecret -}}
 {{- end -}}
 
+{{- define "waarn.serviceAccountName" -}}
+{{- if .Values.serviceAccount.create -}}
+{{- default (include "waarn.fullname" .) .Values.serviceAccount.name -}}
+{{- else -}}
+{{- default "" .Values.serviceAccount.name -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "waarn.postgresqlName" -}}
 {{- $name := include "cluster.fullname" .Subcharts.postgresql -}}
 {{- if gt (len $name) 50 -}}

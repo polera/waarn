@@ -6,6 +6,8 @@ defmodule Waarn.MixProject do
       app: :waarn,
       version: "0.1.0",
       elixir: "~> 1.17",
+      archives: [hex: ">= 2.6.0"],
+      hex: [cooldown: "7d"],
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       aliases: aliases(),
@@ -16,7 +18,8 @@ defmodule Waarn.MixProject do
   def application do
     [
       mod: {Waarn.Application, []},
-      extra_applications: [:logger, :runtime_tools]
+      extra_applications: [:logger, :runtime_tools, :inets, :xmerl],
+      included_applications: [:aws_credentials]
     ]
   end
 
@@ -33,6 +36,7 @@ defmodule Waarn.MixProject do
       {:open_api_spex, "~> 3.21"},
       {:req, "~> 0.5"},
       {:goth, "~> 1.4"},
+      {:aws_credentials, "~> 1.1"},
       {:aws_signature, "~> 0.4"},
       {:ecto_sql, "~> 3.12"},
       {:postgrex, ">= 0.0.0"},

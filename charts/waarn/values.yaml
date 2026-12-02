@@ -9,6 +9,16 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
+serviceAccount:
+  create: false
+  automountServiceAccountToken: false
+  annotations: {}
+  name: ""
+
+cloudAuth:
+  awsIam: false
+  gcpWif: false
+
 clusterDomain: cluster.local
 
 existingSecret: ""
@@ -49,6 +59,8 @@ bootstrap:
   secretKey: bootstrap.json
 
 extraEnv: []
+extraVolumes: []
+extraVolumeMounts: []
 resources: {}
 
 podAnnotations: {}

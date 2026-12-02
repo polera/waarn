@@ -3,7 +3,9 @@ import Config
 config :waarn,
   ecto_repos: [Waarn.Repo],
   start_repo: false,
-  config_path: "waarn.yaml"
+  config_path: "waarn.yaml",
+  aws_iam_auth: false,
+  gcp_wif_auth: false
 
 config :waarn, WaarnWeb.Endpoint,
   url: [host: "localhost"],
