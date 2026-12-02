@@ -4,8 +4,14 @@ OpenAI-compatible AI Gateway written in Elixir/OTP with multi-provider routing (
 
 ## Ports
 
-- `4000` (`PORT`): Gateway API (`/v1/*`, `/health`)
+- `4000` (`PORT`): Gateway API (`/v1/*`), management and reporting APIs, `/health`, `/ready`
 - `4001` (`OPS_PORT`): Admin UI (`/`), Swagger UI (`/swaggerui`), OpenAPI spec (`/api/openapi`), Prometheus metrics (`/metrics`)
+
+## Access & Usage
+
+- Global administrators manage the gateway. Organization administrators manage users and view usage within their organization.
+- Create proxy-only sub-keys with `POST /key/sub-key/generate`, specifying `user_email`, `max_budget_usd`, and `expires_at`. Organizations and teams can configure maximum lifetimes with `max_sub_key_ttl_seconds`.
+- Explore organization, team, and user usage in the Admin UI, including model and agent harness/version breakdowns, filters, and CSV downloads. The `/spend/report` API provides daily spend by user and model.
 
 ## Commands
 
@@ -32,6 +38,6 @@ export WAARN_MASTER_KEY="$(openssl rand -hex 32)"
 make run
 ```
 
-For containers, run `make up` instead from the same shell. Open <http://localhost:4001> and enter the key in the **Master Key** field. Store it in a secret manager, reuse it across restarts and on every node in the same cluster, and use virtual keys for routine API clients. Never commit the master key. Leaving it unset allows unauthenticated access in local dev mode only.
+For containers, run `make up` instead from the same shell. Open <http://localhost:4001> and enter the key in the **Master Key or Administrator API Key** field. Global and organization administrator virtual keys can also sign in with their respective access scopes. Store the master key in a secret manager, reuse it across restarts and on every node in the same cluster, and use virtual keys for routine API clients. Leaving the master key unset allows unauthenticated access in local dev mode only.
 
 Configuration lives in `waarn.yaml` (sample OpenCode client config in `opencode.jsonc`). API reference is generated at `http://localhost:4001/swaggerui`.
