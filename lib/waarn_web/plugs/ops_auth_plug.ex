@@ -3,8 +3,6 @@ defmodule WaarnWeb.Plugs.OpsAuthPlug do
 
   alias Waarn.Auth
 
-  @session_max_age 86_400
-
   def init(opts), do: opts
 
   def call(conn, opts) do
@@ -31,18 +29,7 @@ defmodule WaarnWeb.Plugs.OpsAuthPlug do
 
   defp valid_session?(conn) do
     conn = fetch_session(conn)
-    authenticated = get_session(conn, :admin_authenticated) == true
-    fp = get_session(conn, :admin_key_fp)
-    auth_at = get_session(conn, :admin_auth_at)
-    expected_fp = Auth.master_key_fingerprint()
-    now = System.system_time(:second)
-
-    authenticated and
-      is_binary(expected_fp) and
-      is_binary(fp) and
-      Plug.Crypto.secure_compare(fp, expected_fp) and
-      is_integer(auth_at) and
-      now - auth_at <= @session_max_age
+    WaarnWeb.AdminAuth.valid_session?(get_session(conn))
   end
 
   defp valid_bearer?(conn, allow_metrics_token) do

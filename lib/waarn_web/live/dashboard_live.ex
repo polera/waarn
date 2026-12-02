@@ -8,8 +8,11 @@ defmodule WaarnWeb.DashboardLive do
   @impl true
   def mount(_params, _session, socket) do
     if connected?(socket) do
-      Phoenix.PubSub.subscribe(Waarn.PubSub, "waarn:spend")
-      Phoenix.PubSub.subscribe(Waarn.PubSub, "waarn:cluster_ui")
+      Phoenix.PubSub.subscribe(Waarn.PubSub, SpendLogger.topic(socket.assigns.access_org_id))
+
+      if is_nil(socket.assigns.access_org_id) do
+        Phoenix.PubSub.subscribe(Waarn.PubSub, "waarn:cluster_ui")
+      end
     end
 
     {:ok,
@@ -78,7 +81,7 @@ defmodule WaarnWeb.DashboardLive do
         <span class="muted">Live gateway overview</span>
       </div>
 
-      <SpendFilters.filter_bar filters={@filters} users={@users} />
+      <SpendFilters.filter_bar filters={@filters} users={@users} global={is_nil(@access_org_id)} />
 
       <div class="kpi-grid">
         <div class="card kpi">
@@ -93,17 +96,17 @@ defmodule WaarnWeb.DashboardLive do
           <div class="kpi-label">Spend (USD)</div>
           <div class="kpi-value">$<%= :erlang.float_to_binary(@summary.total_spend_usd * 1.0, decimals: 6) %></div>
         </div>
-        <div class="card kpi">
+        <div :if={is_nil(@access_org_id)} class="card kpi">
           <div class="kpi-label">Deployments</div>
           <div class="kpi-value"><%= @healthy_count %> / <%= @total_deployments %></div>
         </div>
-        <div class="card kpi">
+        <div :if={is_nil(@access_org_id)} class="card kpi">
           <div class="kpi-label">Cluster Nodes</div>
           <div class="kpi-value"><%= length(@cluster_nodes) %></div>
         </div>
       </div>
 
-      <section class="card">
+      <section :if={is_nil(@access_org_id)} class="card">
         <h2>BEAM Cluster</h2>
         <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
           <%= for node <- @cluster_nodes do %>
@@ -112,9 +115,14 @@ defmodule WaarnWeb.DashboardLive do
         </div>
       </section>
 
+      <section :if={@by_model != []} class="card">
+        <h2>Model Usage</h2>
+        <WaarnWeb.ReportComponents.bar_chart title="Requests by model" rows={@by_model} label_key={:model} metric={:requests} />
+      </section>
+
       <section class="card">
         <h2>Recent Requests</h2>
-        <%= if @recent_logs == [] do %>
+        <%= if @entries == [] do %>
           <p class="muted">No requests recorded yet.</p>
         <% else %>
           <div class="table-wrap">
@@ -133,10 +141,10 @@ defmodule WaarnWeb.DashboardLive do
                 </tr>
               </thead>
               <tbody>
-                <%= for log <- @recent_logs do %>
+                <%= for log <- @entries do %>
                   <tr>
                     <td class="mono"><%= SpendFilters.format_timestamp(log.inserted_at) %></td>
-                    <td class="mono"><%= SpendFilters.format_log_user(log, @user_map, @key_map) %></td>
+                    <td class="mono"><SpendFilters.log_user_link log={log} user_map={@user_map} key_map={@key_map} org_id={@access_org_id} /></td>
                     <td class="mono"><%= log.model_name %></td>
                     <td><%= log.provider %></td>
                     <td><%= SpendFilters.format_agent_harness(log) %></td>
@@ -162,25 +170,20 @@ defmodule WaarnWeb.DashboardLive do
   end
 
   defp load_dashboard(socket) do
-    deployments = Config.list_all_deployments()
-    cooled = Enum.count(deployments, &DeploymentTracker.in_cooldown?(&1.id))
-    users = SpendFilters.users()
-    result = socket.assigns.filters |> SpendFilters.to_logger_opts() |> SpendLogger.query()
+    %{filters: filters, access_org_id: org_id} = socket.assigns
+    socket = assign(socket, SpendFilters.load(filters, org_id, include_by_model: true))
 
-    assign(socket,
-      active_tab: :dashboard,
-      users: users,
-      user_map: SpendFilters.user_map(users),
-      key_map: SpendFilters.key_map(),
-      summary: result.summary,
-      recent_logs: result.entries,
-      page: result.page,
-      total_pages: result.total_pages,
-      total_count: result.total_count,
-      per_page: result.per_page,
-      total_deployments: length(deployments),
-      healthy_count: length(deployments) - cooled,
-      cluster_nodes: Cluster.nodes()
-    )
+    if is_nil(org_id) do
+      deployments = Config.list_all_deployments()
+      cooled = Enum.count(deployments, &DeploymentTracker.in_cooldown?(&1.id))
+
+      assign(socket,
+        total_deployments: length(deployments),
+        healthy_count: length(deployments) - cooled,
+        cluster_nodes: Cluster.nodes()
+      )
+    else
+      socket
+    end
   end
 end

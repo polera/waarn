@@ -42,6 +42,242 @@ defmodule WaarnWeb.AuthBudgetRateLimitTest do
     {:ok, bypass: bypass}
   end
 
+  test "organization admins manage only users and teams in their organization" do
+    {:ok, org} = Auth.create_organization(%{"name" => "First"})
+    {:ok, other_org} = Auth.create_organization(%{"name" => "Second"})
+    {:ok, team} = Auth.create_team(%{"organization_id" => org.id})
+    {:ok, second_team} = Auth.create_team(%{"organization_id" => org.id})
+    {:ok, other_team} = Auth.create_team(%{"organization_id" => other_org.id})
+    {:ok, orphan_team} = Auth.create_team(%{})
+
+    {:ok, admin} =
+      Auth.create_user(%{
+        "email" => "admin@example.test",
+        "team_id" => team.id,
+        "role" => "org_admin"
+      })
+
+    {:ok, target} =
+      Auth.create_user(%{"email" => "target@example.test", "team_id" => other_team.id})
+
+    {:ok, unassigned} = Auth.create_user(%{"email" => "unassigned@example.test"})
+
+    {:ok, %{key: key}} =
+      Auth.generate_key(%{"user_id" => admin.id, "organization_id" => other_org.id})
+
+    conn = put_req_header(build_conn(), "authorization", "Bearer #{key}")
+
+    assert %{"data" => [%{"id" => id}]} = json_response(get(conn, "/user/list"), 200)
+    assert id == admin.id
+
+    created =
+      conn
+      |> post("/user/new", %{"email" => "new@example.test", "team_id" => team.id})
+      |> json_response(200)
+
+    assert created["team_id"] == team.id
+
+    assert json_response(
+             post(conn, "/user/update", %{
+               "id" => created["id"],
+               "team_id" => second_team.id,
+               "role" => "org_admin"
+             }),
+             200
+           )["team_id"] == second_team.id
+
+    assert MapSet.new(Enum.map(json_response(get(conn, "/user/list"), 200)["data"], & &1["id"])) ==
+             MapSet.new([admin.id, created["id"]])
+
+    for team_id <- [other_team.id, orphan_team.id, nil, "", "missing"] do
+      assert post(conn, "/user/new", %{"email" => "outside@example.test", "team_id" => team_id}).status ==
+               403
+
+      assert post(conn, "/user/update", %{"id" => created["id"], "team_id" => team_id}).status ==
+               403
+    end
+
+    assert post(conn, "/user/new", %{"email" => "missing@example.test"}).status == 403
+
+    assert post(conn, "/user/new", %{
+             "email" => "global@example.test",
+             "team_id" => team.id,
+             "role" => "global_admin"
+           }).status == 403
+
+    assert post(conn, "/user/update", %{"id" => created["id"], "role" => "global_admin"}).status ==
+             403
+
+    assert post(conn, "/user/update", %{"id" => created["id"], "organization_id" => other_org.id}).status ==
+             403
+
+    for user <- [target, unassigned] do
+      assert post(conn, "/user/update", %{"id" => user.id, "team_id" => team.id}).status == 403
+      assert post(conn, "/user/delete", %{"id" => user.id}).status == 403
+      assert Auth.get_user(user.id) == user
+    end
+
+    for path <- ["/user/update", "/user/delete"] do
+      assert post(conn, path, %{}).status == 400
+      assert post(conn, path, %{"id" => ""}).status == 400
+      assert post(conn, path, %{"id" => "missing"}).status == 404
+    end
+
+    assert json_response(post(conn, "/user/delete", %{"id" => created["id"]}), 200) == %{
+             "deleted" => true
+           }
+
+    assert Auth.get_user(created["id"]) == nil
+
+    for path <- [
+          "/key/info",
+          "/organization/list",
+          "/team/list",
+          "/credentials/list"
+        ] do
+      assert get(conn, path).status == 403
+    end
+
+    for path <- [
+          "/key/generate",
+          "/key/update",
+          "/key/delete",
+          "/organization/new",
+          "/organization/update",
+          "/organization/delete",
+          "/team/new",
+          "/team/update",
+          "/team/delete",
+          "/credentials/set",
+          "/credentials/delete"
+        ] do
+      assert post(conn, path, %{}).status == 403
+    end
+  end
+
+  test "user management requires an authenticated current organization admin" do
+    {:ok, org} = Auth.create_organization(%{})
+    {:ok, other_org} = Auth.create_organization(%{})
+    {:ok, team} = Auth.create_team(%{"organization_id" => org.id})
+    {:ok, other_team} = Auth.create_team(%{"organization_id" => other_org.id})
+    {:ok, no_org_team} = Auth.create_team(%{})
+
+    {:ok, admin} =
+      Auth.create_user(%{
+        "email" => "admin@example.test",
+        "team_id" => team.id,
+        "role" => "org_admin"
+      })
+
+    {:ok, member} = Auth.create_user(%{"email" => "member@example.test", "team_id" => team.id})
+
+    {:ok, global} =
+      Auth.create_user(%{"email" => "global@example.test", "role" => "global_admin"})
+
+    {:ok, %{key: key}} = Auth.generate_key(%{"user_id" => admin.id})
+
+    {:ok, %{key: member_key}} =
+      Auth.generate_key(%{"user_id" => member.id, "organization_id" => org.id})
+
+    {:ok, %{key: global_key}} = Auth.generate_key(%{"user_id" => global.id})
+    {:ok, %{key: unlinked_key}} = Auth.generate_key(%{"organization_id" => org.id})
+    past = DateTime.add(DateTime.utc_now(), -60, :second) |> DateTime.to_iso8601()
+    {:ok, %{key: expired_key}} = Auth.generate_key(%{"user_id" => admin.id, "expires_at" => past})
+    conn = put_req_header(build_conn(), "authorization", "Bearer #{key}")
+
+    assert get(build_conn(), "/user/list").status == 401
+
+    assert get(put_req_header(build_conn(), "authorization", "Bearer invalid"), "/user/list").status ==
+             401
+
+    assert get(
+             put_req_header(build_conn(), "authorization", "Bearer #{expired_key}"),
+             "/user/list"
+           ).status == 401
+
+    assert get(
+             put_req_header(build_conn(), "authorization", "Bearer #{global_key}"),
+             "/user/list"
+           ).status == 200
+
+    for forbidden_key <- [member_key, unlinked_key] do
+      assert get(
+               put_req_header(build_conn(), "authorization", "Bearer #{forbidden_key}"),
+               "/user/list"
+             ).status == 403
+    end
+
+    assert get(conn, "/user/list").status == 200
+    {:ok, _} = Auth.update_user(admin.id, %{"role" => "member"})
+    assert get(conn, "/user/list").status == 403
+    {:ok, _} = Auth.update_user(admin.id, %{"role" => "org_admin", "team_id" => other_team.id})
+    assert %{"data" => [%{"id" => id}]} = json_response(get(conn, "/user/list"), 200)
+    assert id == admin.id
+    {:ok, _} = Auth.update_user(admin.id, %{"team_id" => no_org_team.id})
+    assert get(conn, "/user/list").status == 403
+    {:ok, _} = Auth.update_user(admin.id, %{"team_id" => team.id})
+    :ok = Auth.delete_organization(org.id)
+    assert get(conn, "/user/list").status == 403
+    :ok = Auth.delete_user(admin.id)
+    assert get(conn, "/user/list").status == 403
+    :ok = Auth.delete_key(key)
+    assert get(conn, "/user/list").status == 401
+  end
+
+  test "open development mode preserves unrestricted user management without a key" do
+    previous = Application.fetch_env(:waarn, :allow_open_dev_mode)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:waarn, :allow_open_dev_mode, value)
+        :error -> Application.delete_env(:waarn, :allow_open_dev_mode)
+      end
+    end)
+
+    Auth.put_master_key(nil)
+    Application.put_env(:waarn, :allow_open_dev_mode, true)
+
+    user =
+      build_conn()
+      |> post("/user/new", %{"email" => "dev@example.test", "role" => "global_admin"})
+      |> json_response(200)
+
+    assert json_response(get(build_conn(), "/user/list"), 200) == %{"data" => [user]}
+  end
+
+  test "master user management remains unrestricted across organizations" do
+    {:ok, org} = Auth.create_organization(%{})
+    {:ok, other_org} = Auth.create_organization(%{})
+    {:ok, team} = Auth.create_team(%{"organization_id" => org.id})
+    {:ok, other_team} = Auth.create_team(%{"organization_id" => other_org.id})
+    {:ok, user} = Auth.create_user(%{"email" => "user@example.test", "team_id" => team.id})
+    conn = put_req_header(build_conn(), "authorization", "Bearer sk-master-secret")
+
+    global =
+      json_response(
+        post(conn, "/user/new", %{"email" => "global@example.test", "role" => "global_admin"}),
+        200
+      )
+
+    assert global["role"] == "global_admin"
+
+    assert MapSet.new(Enum.map(json_response(get(conn, "/user/list"), 200)["data"], & &1["id"])) ==
+             MapSet.new([user.id, global["id"]])
+
+    assert json_response(
+             post(conn, "/user/update", %{"id" => user.id, "team_id" => other_team.id}),
+             200
+           )["team_id"] == other_team.id
+
+    assert json_response(post(conn, "/user/delete", %{"id" => user.id}), 200) == %{
+             "deleted" => true
+           }
+
+    assert json_response(post(conn, "/user/delete", %{"id" => global["id"]}), 200) == %{
+             "deleted" => true
+           }
+  end
+
   test "enforces master key on admin endpoints and manages org, team, user, and virtual key lifecycle" do
     unauth = post(build_conn(), "/key/generate", %{})
     assert unauth.status == 401

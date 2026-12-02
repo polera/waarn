@@ -67,12 +67,23 @@ defmodule WaarnWeb.OpsRouter do
     live_session :admin,
       on_mount: [{WaarnWeb.AdminAuth, :ensure_authenticated}],
       layout: {WaarnWeb.Layouts, :app} do
-      live "/", DashboardLive, :index
       live "/models", ModelsLive, :index
       live "/keys", KeysLive, :index
-      live "/access", AccessLive, :index
-      live "/usage", UsageLive, :index
       live "/settings", SettingsLive, :index
+    end
+
+    live_session :access,
+      on_mount: [{WaarnWeb.AdminAuth, :ensure_access_authenticated}],
+      layout: {WaarnWeb.Layouts, :app} do
+      live "/", DashboardLive, :index
+      live "/usage", UsageLive, :index
+      live "/access", AccessLive, :index
+      live "/access/users", AccessLive, :top_level_users
+      live "/access/users/:user_id/usage", UserUsageLive, :show
+      live "/access/organizations/:organization_id", AccessLive, :organization
+      live "/access/organizations/:organization_id/teams/:team_id", AccessLive, :team
+      live "/access/organizations/:organization_id/usage", RollupUsageLive, :organization
+      live "/access/organizations/:organization_id/teams/:team_id/usage", RollupUsageLive, :team
     end
   end
 end

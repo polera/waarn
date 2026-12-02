@@ -2,7 +2,41 @@ defmodule WaarnWeb.AdminController do
   use Phoenix.Controller, formats: [:json]
   use OpenApiSpex.ControllerSpecs
 
+  alias OpenApiSpex.Schema
   alias Waarn.{Auth, Budget, Credentials, SpendLogger}
+
+  operation(:generate_sub_key,
+    summary: "Generate a proxy-only API sub-key for a user",
+    description:
+      "Organization administrators may issue sub-keys only for users in their organization. The shorter of the organization's and team's configured lifetimes applies. The key secret is returned only at issuance.",
+    request_body:
+      {"Sub-key settings", "application/json",
+       %Schema{
+         type: :object,
+         required: [:user_email, :max_budget_usd, :expires_at],
+         properties: %{
+           user_email: %Schema{type: :string, format: :email},
+           max_budget_usd: %Schema{type: :number, minimum: 0},
+           expires_at: %Schema{type: :string, format: :"date-time"},
+           allowed_models: %Schema{type: :array, items: %Schema{type: :string}},
+           rpm_limit: %Schema{type: :integer, minimum: 0},
+           tpm_limit: %Schema{type: :integer, minimum: 0}
+         }
+       }, required: true},
+    responses: [ok: {"Generated sub-key", "application/json", %Schema{type: :object}}]
+  )
+
+  def generate_sub_key(conn, params) do
+    case Auth.generate_sub_key(params, conn.assigns.waarn_user_scope) do
+      {:ok, key} ->
+        conn
+        |> put_resp_header("cache-control", "no-store")
+        |> json(key |> Map.delete(:key_hash) |> serialize_record())
+
+      {:error, reason} ->
+        render_error(conn, reason)
+    end
+  end
 
   operation(:generate_key,
     summary: "Generate a virtual API key",
@@ -77,6 +111,7 @@ defmodule WaarnWeb.AdminController do
 
   operation(:create_organization,
     summary: "Create an organization",
+    description: "Set max_sub_key_ttl_seconds to a positive integer to cap sub-key lifetimes.",
     responses: [ok: {"Organization", "application/json", %OpenApiSpex.Schema{type: :object}}]
   )
 
@@ -99,6 +134,8 @@ defmodule WaarnWeb.AdminController do
 
   operation(:update_organization,
     summary: "Update an organization",
+    description:
+      "Set max_sub_key_ttl_seconds to a positive integer to cap sub-key lifetimes, or null to unset it.",
     responses: [ok: {"Organization", "application/json", %OpenApiSpex.Schema{type: :object}}]
   )
 
@@ -131,6 +168,7 @@ defmodule WaarnWeb.AdminController do
 
   operation(:create_team,
     summary: "Create a team",
+    description: "Set max_sub_key_ttl_seconds to a positive integer to cap sub-key lifetimes.",
     responses: [ok: {"Team", "application/json", %OpenApiSpex.Schema{type: :object}}]
   )
 
@@ -153,6 +191,8 @@ defmodule WaarnWeb.AdminController do
 
   operation(:update_team,
     summary: "Update a team",
+    description:
+      "Set max_sub_key_ttl_seconds to a positive integer to cap sub-key lifetimes, or null to inherit the organization limit.",
     responses: [ok: {"Team", "application/json", %OpenApiSpex.Schema{type: :object}}]
   )
 
@@ -189,8 +229,10 @@ defmodule WaarnWeb.AdminController do
   )
 
   def create_user(conn, params) do
-    case Auth.create_user(params) do
-      {:ok, user} -> json(conn, serialize_record(user))
+    with :ok <- authorize_user_changes(conn.assigns.waarn_user_scope, params, :create),
+         {:ok, user} <- Auth.create_user(params) do
+      json(conn, serialize_record(user))
+    else
       {:error, reason} -> render_error(conn, reason)
     end
   end
@@ -201,7 +243,11 @@ defmodule WaarnWeb.AdminController do
   )
 
   def list_users(conn, _params) do
-    users = Enum.map(Auth.list_users(), &serialize_record/1)
+    users =
+      Auth.list_users()
+      |> Enum.filter(&visible_user?(conn.assigns.waarn_user_scope, &1))
+      |> Enum.map(&serialize_record/1)
+
     json(conn, %{data: users})
   end
 
@@ -211,8 +257,11 @@ defmodule WaarnWeb.AdminController do
   )
 
   def update_user(conn, %{"id" => id} = params) when is_binary(id) and id != "" do
-    case Auth.update_user(id, params) do
-      {:ok, user} -> json(conn, serialize_record(user))
+    with :ok <- authorize_user_target(conn.assigns.waarn_user_scope, id),
+         :ok <- authorize_user_changes(conn.assigns.waarn_user_scope, params, :update),
+         {:ok, user} <- Auth.update_user(id, params) do
+      json(conn, serialize_record(user))
+    else
       {:error, reason} -> render_error(conn, reason)
     end
   end
@@ -227,8 +276,10 @@ defmodule WaarnWeb.AdminController do
   )
 
   def delete_user(conn, %{"id" => id}) when is_binary(id) and id != "" do
-    case Auth.delete_user(id) do
-      :ok -> json(conn, %{deleted: true})
+    with :ok <- authorize_user_target(conn.assigns.waarn_user_scope, id),
+         :ok <- Auth.delete_user(id) do
+      json(conn, %{deleted: true})
+    else
       {:error, reason} -> render_error(conn, reason)
     end
   end
@@ -249,7 +300,9 @@ defmodule WaarnWeb.AdminController do
         _ -> 50
       end
 
-    logs = Enum.map(SpendLogger.list_recent(limit), &serialize_record/1)
+    logs =
+      conn.assigns.waarn_user_scope |> recent_spend_logs(limit) |> Enum.map(&serialize_record/1)
+
     json(conn, %{data: logs})
   end
 
@@ -259,7 +312,30 @@ defmodule WaarnWeb.AdminController do
   )
 
   def spend_summary(conn, _params) do
-    json(conn, SpendLogger.summary())
+    summary =
+      case conn.assigns.waarn_user_scope do
+        :all -> SpendLogger.summary()
+        {:organization, id} -> SpendLogger.query(scope: {:organization, id}).summary
+      end
+
+    json(conn, summary)
+  end
+
+  defp recent_spend_logs(:all, limit), do: SpendLogger.list_recent(limit)
+
+  defp recent_spend_logs({:organization, id}, limit) do
+    opts = [scope: {:organization, id}, per_page: min(limit, 100)]
+    result = SpendLogger.query(opts)
+    pages = min(result.total_pages, div(limit + 99, 100))
+
+    if pages > 1 do
+      additional =
+        Enum.flat_map(2..pages, &SpendLogger.query(Keyword.put(opts, :page, &1)).entries)
+
+      Enum.take(result.entries ++ additional, limit)
+    else
+      result.entries
+    end
   end
 
   operation(:set_credential,
@@ -311,6 +387,50 @@ defmodule WaarnWeb.AdminController do
     bad_request(conn, "missing name parameter")
   end
 
+  defp visible_user?(:all, _user), do: true
+
+  defp visible_user?({:organization, org_id}, user) do
+    Auth.user_organization_id(user) == org_id
+  end
+
+  defp authorize_user_target(:all, _id), do: :ok
+
+  defp authorize_user_target(scope, id) do
+    case Auth.get_user(id) do
+      nil -> {:error, :not_found}
+      %{role: "global_admin"} -> {:error, :forbidden}
+      user -> if visible_user?(scope, user), do: :ok, else: {:error, :forbidden}
+    end
+  end
+
+  defp authorize_user_changes(:all, _params, _action), do: :ok
+
+  defp authorize_user_changes({:organization, org_id}, params, action) do
+    team_id = params["team_id"]
+
+    if params["role"] == "global_admin" or
+         (Map.has_key?(params, "organization_id") and params["organization_id"] != org_id) or
+         ((action == :create or Map.has_key?(params, "team_id")) and
+            not team_in_organization?(team_id, org_id)) do
+      {:error, :forbidden}
+    else
+      :ok
+    end
+  end
+
+  defp team_in_organization?(team_id, org_id) when is_binary(team_id) do
+    case Auth.get_team(String.trim(team_id)) do
+      %{organization_id: ^org_id} -> true
+      _ -> false
+    end
+  end
+
+  defp team_in_organization?(_team_id, _org_id), do: false
+
+  defp render_error(conn, :forbidden) do
+    conn |> put_status(403) |> json(%{error: %{message: "forbidden", type: "forbidden"}})
+  end
+
   defp render_error(conn, :not_found) do
     conn |> put_status(404) |> json(%{error: %{message: "resource not found", type: "not_found"}})
   end
@@ -321,8 +441,46 @@ defmodule WaarnWeb.AdminController do
     |> json(%{error: %{message: "email already exists", type: "conflict"}})
   end
 
+  defp render_error(conn, :state_sync_unavailable) do
+    conn
+    |> put_status(503)
+    |> json(%{error: %{message: "cluster state is unavailable", type: "service_unavailable"}})
+  end
+
+  defp render_error(conn, :invalid_sub_key_user),
+    do: bad_request(conn, "user_email must be a non-empty string")
+
+  defp render_error(conn, :sub_key_budget_required),
+    do: bad_request(conn, "max_budget_usd is required for sub-keys")
+
+  defp render_error(conn, :invalid_sub_key_expiration),
+    do: bad_request(conn, "expires_at must be a future ISO-8601 timestamp")
+
+  defp render_error(conn, :invalid_sub_key_assignment),
+    do:
+      bad_request(
+        conn,
+        "sub-key assignment must match the user's organization and team and cannot be changed"
+      )
+
+  defp render_error(conn, {:sub_key_lifetime_exceeded, seconds}),
+    do: bad_request(conn, "sub-key lifetime exceeds the configured maximum of #{seconds} seconds")
+
+  defp render_error(conn, :invalid_sub_key_ttl),
+    do:
+      bad_request(
+        conn,
+        "max_sub_key_ttl_seconds must be a positive whole number of seconds or null"
+      )
+
+  defp render_error(conn, :invalid_key_models),
+    do: bad_request(conn, "allowed_models must contain only model names")
+
   defp render_error(conn, :invalid_email), do: bad_request(conn, "valid email is required")
   defp render_error(conn, :invalid_budget), do: bad_request(conn, "budget must be non-negative")
+
+  defp render_error(conn, :global_admin_requires_no_org),
+    do: bad_request(conn, "Global admins cannot belong to an organization")
 
   defp render_error(conn, :invalid_role),
     do: bad_request(conn, "role must be member, org_admin, or global_admin")

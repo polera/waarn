@@ -1,4 +1,4 @@
-baseURL = "https://waarn.ipx.dev/"
+baseURL = "https://waarn.dev/"
 languageCode = "en-us"
-title = "waarn — Workflow-Aware Routing Network"
+title = "waarn - Workflow Aware Agent Routing Network"
 disableKinds = ["taxonomy", "term", "RSS", "sitemap"]

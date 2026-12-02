@@ -1,5 +1,5 @@
 defmodule Waarn.KeySnapshotManifest do
-  @version 1
+  @version 2
 
   @enforce_keys [:version, :revision, :digests]
   defstruct [:version, :revision, :digests]

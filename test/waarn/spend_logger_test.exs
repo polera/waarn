@@ -162,8 +162,125 @@ defmodule Waarn.SpendLoggerTest do
              "—"
   end
 
+  test "scopes buffered spend at the time it was recorded" do
+    assert_scoped_spend(fn -> :ok end)
+  end
+
   @tag skip: if(is_nil(System.get_env("WAARN_TEST_DATABASE_URL")), do: "No test database URL")
-  test "normalizes Postgres timestamps and user IDs on query and auth hydration" do
+  test "scopes persisted spend at the time it was recorded" do
+    start_repo()
+
+    assert_scoped_spend(fn ->
+      assert :ok = SpendLogger.flush_now()
+      assert :ok = SpendLogger.reset()
+    end)
+  end
+
+  test "records the user's current team only when it agrees with the recorded organization" do
+    Auth.reset()
+    on_exit(fn -> Auth.reset() end)
+
+    {:ok, org} = Auth.create_organization(%{"name" => "Home"})
+    {:ok, other} = Auth.create_organization(%{"name" => "Away"})
+    {:ok, team} = Auth.create_team(%{"organization_id" => org.id})
+    {:ok, explicit_team} = Auth.create_team(%{"organization_id" => org.id})
+    {:ok, user} = Auth.create_user(%{"email" => "member@example.test", "team_id" => team.id})
+    {:ok, key} = Auth.generate_key(%{"user_id" => user.id})
+
+    log_entry(%{user_id: user.id, model_name: "inferred"})
+    log_entry(%{api_key_id: key.id, model_name: "via-key"})
+    log_entry(%{user_id: user.id, team_id: explicit_team.id, model_name: "explicit"})
+    log_entry(%{user_id: user.id, organization_id: other.id, model_name: "mismatched"})
+
+    recorded =
+      SpendLogger.list_recent()
+      |> Map.new(&{&1.model_name, {&1.team_id, &1.organization_id}})
+
+    assert recorded["inferred"] == {team.id, org.id}
+    assert recorded["via-key"] == {team.id, org.id}
+    assert recorded["explicit"] == {explicit_team.id, org.id}
+    assert recorded["mismatched"] == {nil, nil}
+  end
+
+  defp assert_scoped_spend(persist) do
+    Auth.reset()
+    on_exit(fn -> Auth.reset() end)
+
+    {:ok, org} = Auth.create_organization(%{"name" => "First"})
+    {:ok, other} = Auth.create_organization(%{"name" => "Second"})
+    {:ok, team} = Auth.create_team(%{"organization_id" => org.id})
+    {:ok, other_team} = Auth.create_team(%{"organization_id" => other.id})
+    {:ok, user} = Auth.create_user(%{"email" => "moving@example.test", "team_id" => team.id})
+    {:ok, key} = Auth.generate_key(%{"organization_id" => org.id})
+
+    ts = ~U[2026-11-27 05:10:00.000000Z]
+    day = DateTime.to_date(ts)
+
+    log_entry(%{user_id: user.id, model_name: "user-attributed", inserted_at: ts})
+    log_entry(%{team_id: team.id, model_name: "team-attributed", inserted_at: ts})
+    log_entry(%{api_key_id: key.id, model_name: "org-attributed", inserted_at: ts})
+    log_entry(%{model_name: "master", inserted_at: ts})
+    persist.()
+
+    assert {:ok, _} = Auth.update_user(user.id, %{"team_id" => other_team.id})
+    assert {:ok, _} = Auth.update_key(key.id, %{"organization_id" => other.id})
+    log_entry(%{user_id: user.id, model_name: "after-transfer", inserted_at: ts})
+    log_entry(%{team_id: team.id, user_id: user.id, model_name: "conflicting", inserted_at: ts})
+    persist.()
+
+    scope = {:organization, org.id}
+    other_scope = {:organization, other.id}
+    result = SpendLogger.query(scope: scope, include_by_model: true, per_page: 2, page: 2)
+    assert %{total_count: 3, page: 2, total_pages: 2, entries: [_]} = result
+    assert result.summary == %{total_requests: 3, total_tokens: 45, total_spend_usd: 0.003}
+
+    assert Enum.map(result.by_model, & &1.model) ==
+             ~w(org-attributed team-attributed user-attributed)
+
+    assert %{total_count: 2} = SpendLogger.query(scope: scope, user_id: :unassigned)
+    assert %{total_count: 0} = SpendLogger.query(scope: scope, model: "master")
+    assert %{total_count: 0} = SpendLogger.query(scope: {:organization, nil})
+    assert %{total_count: 6} = SpendLogger.query()
+    assert %{entries: [%{model_name: "after-transfer"}]} = SpendLogger.query(scope: other_scope)
+
+    assert [
+             %{id: team_id, requests: 2, tokens: 30, spend: 0.002},
+             %{id: nil, requests: 1, tokens: 15, spend: 0.001}
+           ] = SpendLogger.query(scope: scope, group_by: :team).breakdown
+
+    assert team_id == team.id
+
+    team_scoped = SpendLogger.query(scope: scope, team_id: team.id, group_by: :user)
+    assert team_scoped.total_count == 2
+    assert [%{id: user_id, requests: 1}, %{id: nil, requests: 1}] = team_scoped.breakdown
+    assert user_id == user.id
+
+    assert [%{id: ^user_id, requests: 2}, %{id: nil, requests: 1}] =
+             SpendLogger.query(team_id: team.id, group_by: :user).breakdown
+
+    assert [%{id: other_team_id, requests: 1}] =
+             SpendLogger.query(scope: other_scope, group_by: :team).breakdown
+
+    assert other_team_id == other_team.id
+
+    assert [%{id: ^team_id, requests: 1}] =
+             SpendLogger.query(scope: scope, user_id: user.id, group_by: :team).breakdown
+
+    assert %{total_count: 0, breakdown: []} =
+             SpendLogger.query(team_id: "not-a-uuid", group_by: :user)
+
+    assert %{breakdown: []} = SpendLogger.query(scope: scope)
+
+    users = %{user.id => user.email}
+
+    assert {:ok, [%{model: "user-attributed"}]} =
+             SpendLogger.daily_by_user(users, day, day, scope: scope)
+
+    assert {:ok, [%{model: "after-transfer"}]} =
+             SpendLogger.daily_by_user(users, day, day, scope: other_scope)
+  end
+
+  defp start_repo do
     start_supervised!(
       {Repo, url: System.fetch_env!("WAARN_TEST_DATABASE_URL"), pool: Sandbox, pool_size: 2}
     )
@@ -172,7 +289,11 @@ defmodule Waarn.SpendLoggerTest do
     :ok = Sandbox.mode(Repo, :manual)
     :ok = Sandbox.checkout(Repo)
     :ok = Sandbox.mode(Repo, {:shared, self()})
+  end
 
+  @tag skip: if(is_nil(System.get_env("WAARN_TEST_DATABASE_URL")), do: "No test database URL")
+  test "normalizes Postgres timestamps and user IDs on query and auth hydration" do
+    start_repo()
     Auth.reset()
 
     on_exit(fn ->
@@ -198,7 +319,16 @@ defmodule Waarn.SpendLoggerTest do
     assert :ok = SpendLogger.flush_now()
     assert :ok = SpendLogger.reset()
 
-    result = SpendLogger.query(user_id: alice.id, from: DateTime.add(ts, -60, :second))
+    result =
+      SpendLogger.query(
+        user_id: alice.id,
+        from: DateTime.add(ts, -60, :second),
+        include_by_agent: true
+      )
+
+    assert [%{agent: "Claude Code 2.1.0", requests: 1, tokens: 15, spend: 0.001}] =
+             result.by_agent
+
     assert result.total_count == 1
     assert [entry] = result.entries
     assert %DateTime{} = entry.inserted_at

@@ -2,35 +2,40 @@
 title: "waarn"
 ---
 
-## Unified API (`:4000`)
+**waarn** (*Workflow Aware Agent Routing Network*) is an OpenAI-compatible AI Gateway written in Elixir/OTP. It provides a single endpoint for routing requests across multiple model providers with virtual keys, rate limits, budgets, caching, guardrails, and native BEAM clustering.
 
-Route OpenAI-compatible traffic across **OpenAI**, **GCP Vertex AI**, **Anthropic**, **AWS Bedrock**, and **OpenRouter**:
+## Ports
 
-- `POST /v1/chat/completions` (unary & SSE streaming with usage accounting and streaming PII redaction)
-- `POST /v1/responses` & `POST /v1/messages`
-- `GET /v1/models`, `POST /v1/embeddings`, `/v1/images/generations`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/rerank`
+| Port | Service | Endpoints |
+| :--- | :--- | :--- |
+| `:4000` | Gateway API | `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/models`, `/v1/embeddings`, `/v1/images/generations`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/rerank`, `/health`, `/ready` |
+| `:4001` | Operations & Admin | Admin UI (`/`), Swagger UI (`/swaggerui`), OpenAPI (`/api/openapi`), Prometheus (`/metrics`) |
 
-## Routing & Reliability
+## Providers & Routing
 
-- Virtual model groups with round-robin, weighted, and least-latency routing
-- **Jev (`System One`)** pre-routing classification (model tiering + parallel guardrail scoring with fail-open fallback, caching, circuit-breaker cooldowns, and persistent PostgreSQL route configurations)
-- Automatic retries, cross-model fallback chains (enforcing per-key `allowed_models`), and ETS-backed circuit-breaker cooldowns
-- Native **BEAM clustering** (`libcluster` + `Phoenix.PubSub`) syncing cooldowns, virtual keys, orgs/teams/users, deployments, encrypted credentials, budgets, and routing/runtime settings across nodes
+- **Providers:** OpenAI, GCP Vertex AI, Anthropic, AWS Bedrock, and OpenRouter.
+- **Virtual model groups:** Round-robin, weighted, and least-latency routing with automatic retries, fallback chains, and ETS-backed circuit-breaker cooldowns.
+- **Jev (`System One`):** Pre-routing classification for model tiering and parallel guardrail scoring (`MaxTokens`, Luhn-verified `PIIRedaction`) with fail-open fallback and persistent PostgreSQL route configuration.
+- **BEAM clustering:** Native `libcluster` + `Phoenix.PubSub` synchronization of cooldowns, virtual keys, orgs/teams/users, deployments, encrypted credentials, budgets, and routing settings.
 
-## Governance & Operations (`:4001`)
+## Governance & Operations
 
-- **Phoenix LiveView Admin UI** with full CRUD for organizations, teams, users, virtual keys, model deployments, routing & Jev classifier routes, and **AES-256-GCM** encrypted provider credentials, plus live cluster nodes, model playground, time/user/model-filtered spend analytics, and runtime cache/guardrail controls
-- Virtual API keys, atomic micro-USD key/user/team/org budgets (with upstream cost accounting and vendor-prefixed pricing) with full-history Postgres hydration, **Valkey**-backed RPM/TPM rate limits & tenant-scoped response caching, and pluggable guardrails (`MaxTokens`, Luhn-verified `PIIRedaction`)
-- Fail-closed production security: PBKDF2 credential key derivation, SSRF and secrets-path validation, strict CSP and LiveView origin checks, rate-limited master-key sessions invalidated on key rotation, structured audit logs, and non-root containers
-- Durable **PostgreSQL** storage (`AyeSQL` compiled SQL with startup hydration for deployments, credentials, auth, budgets, and routing settings), protected Prometheus `/metrics` & OpenAPI/Swagger UI, W3C `traceparent` tracing, and multi-node `podman-compose` / `docker compose` local dev
+- **Phoenix LiveView Admin UI:** CRUD for organizations, teams, users, virtual keys, model deployments, routing/Jev settings, and `AES-256-GCM` encrypted provider credentials, plus a model playground and filtered spend analytics.
+- **Budgets & rate limits:** Atomic micro-USD budgets (key, user, team, org) with upstream cost accounting and Valkey-backed RPM/TPM limits and tenant-scoped caching.
+- **Storage & security:** PostgreSQL (`AyeSQL` compiled SQL) with startup hydration, PBKDF2 key derivation, SSRF/secrets-path validation, strict CSP, W3C `traceparent` tracing, and structured audit logs.
 
-### Set the admin master key
+## Quickstart
 
-`WAARN_MASTER_KEY` is the secret you enter to sign in to the Admin UI. Generate a random key once and export it before starting WAARN:
+Generate a master key for the Admin UI and start either a local BEAM node or the multi-node `podman-compose` stack:
 
 ```sh
 export WAARN_MASTER_KEY="$(openssl rand -hex 32)"
+
+# Local BEAM node
 make run
+
+# Multi-node cluster with Postgres & Valkey
+make up
 ```
 
-For containers, run `make up` instead from the same shell. Open <http://localhost:4001> and enter the key in the **Master Key** field. Store it in a secret manager and use virtual keys for routine API clients. Production requires a master key; leaving it unset allows unauthenticated access in local dev mode only.
+Open <http://localhost:4001> and enter the key in the **Master Key** field. Leaving `WAARN_MASTER_KEY` unset allows unauthenticated access in local dev mode only; production (`MIX_ENV=prod`) fails closed unless `SECRET_KEY_BASE`, `WAARN_ENCRYPTION_KEY`, and `WAARN_MASTER_KEY` are set.

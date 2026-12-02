@@ -46,6 +46,54 @@ a {
   text-decoration: none;
 }
 
+.user-usage-link {
+  color: var(--accent);
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+
+.report-chart {
+  margin: 0 0 1rem;
+}
+
+.report-chart figcaption {
+  font-weight: 600;
+}
+
+.report-chart ul {
+  display: grid;
+  gap: 0.45rem;
+  margin: 0.5rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.report-chart li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(6rem, auto);
+  gap: 0.75rem;
+  align-items: center;
+}
+
+.report-chart-label {
+  overflow-wrap: anywhere;
+}
+
+.report-chart-track {
+  background: var(--border);
+  border-radius: 0.25rem;
+  overflow: hidden;
+}
+
+.report-chart-bar {
+  height: 0.65rem;
+  background: var(--accent);
+}
+
+.report-chart li > :last-child {
+  text-align: right;
+}
+
 .topbar {
   display: flex;
   align-items: center;
@@ -62,6 +110,16 @@ a {
   gap: 0.5rem;
   font-weight: 700;
   font-size: 1.1rem;
+}
+
+.brand-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.brand-mark {
+  flex-shrink: 0;
 }
 
 .badge {
@@ -324,6 +382,24 @@ textarea {
 input:not([type="checkbox"]):not([type="radio"]),
 select {
   height: 2.25rem;
+}
+
+input[type="date"] {
+  color-scheme: light dark;
+  accent-color: var(--accent);
+}
+
+input[type="date"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (forced-colors: none) {
+  input[type="date"]::-webkit-calendar-picker-indicator {
+    background: var(--accent);
+    cursor: pointer;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='5' width='18' height='16' rx='2'/%3E%3Cpath d='M7 3v4m10-4v4M3 10h18'/%3E%3C/svg%3E") center / contain no-repeat;
+  }
 }
 
 input[readonly] {

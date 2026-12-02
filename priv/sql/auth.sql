@@ -1,9 +1,9 @@
 -- name: insert_organization
-INSERT INTO organizations (id, name, max_budget_usd, budget_reset_at, inserted_at, updated_at)
-VALUES (:id, :name, :max_budget_usd, :budget_reset_at, :inserted_at, :updated_at);
+INSERT INTO organizations (id, name, max_budget_usd, budget_reset_at, max_sub_key_ttl_seconds, inserted_at, updated_at)
+VALUES (:id, :name, :max_budget_usd, :budget_reset_at, :max_sub_key_ttl_seconds, :inserted_at, :updated_at);
 
 -- name: list_organizations
-SELECT id, name, max_budget_usd, budget_reset_at, inserted_at, updated_at
+SELECT id, name, max_budget_usd, budget_reset_at, max_sub_key_ttl_seconds, inserted_at, updated_at
 FROM organizations
 ORDER BY inserted_at DESC;
 
@@ -12,6 +12,7 @@ UPDATE organizations
 SET name = :name,
     max_budget_usd = :max_budget_usd,
     budget_reset_at = :budget_reset_at,
+    max_sub_key_ttl_seconds = :max_sub_key_ttl_seconds,
     updated_at = :updated_at
 WHERE id = :id;
 
@@ -20,11 +21,11 @@ DELETE FROM organizations
 WHERE id = :id;
 
 -- name: insert_team
-INSERT INTO teams (id, organization_id, name, max_budget_usd, rpm_limit, tpm_limit, inserted_at, updated_at)
-VALUES (:id, :organization_id, :name, :max_budget_usd, :rpm_limit, :tpm_limit, :inserted_at, :updated_at);
+INSERT INTO teams (id, organization_id, name, max_budget_usd, rpm_limit, tpm_limit, max_sub_key_ttl_seconds, inserted_at, updated_at)
+VALUES (:id, :organization_id, :name, :max_budget_usd, :rpm_limit, :tpm_limit, :max_sub_key_ttl_seconds, :inserted_at, :updated_at);
 
 -- name: list_teams
-SELECT id, organization_id, name, max_budget_usd, rpm_limit, tpm_limit, inserted_at, updated_at
+SELECT id, organization_id, name, max_budget_usd, rpm_limit, tpm_limit, max_sub_key_ttl_seconds, inserted_at, updated_at
 FROM teams
 ORDER BY inserted_at DESC;
 
@@ -35,6 +36,7 @@ SET organization_id = :organization_id,
     max_budget_usd = :max_budget_usd,
     rpm_limit = :rpm_limit,
     tpm_limit = :tpm_limit,
+    max_sub_key_ttl_seconds = :max_sub_key_ttl_seconds,
     updated_at = :updated_at
 WHERE id = :id;
 
@@ -72,6 +74,7 @@ INSERT INTO api_keys (
   organization_id,
   team_id,
   user_id,
+  is_sub_key,
   allowed_models,
   max_budget_usd,
   rpm_limit,
@@ -87,6 +90,7 @@ VALUES (
   :organization_id,
   :team_id,
   :user_id,
+  :is_sub_key,
   :allowed_models,
   :max_budget_usd,
   :rpm_limit,
@@ -104,6 +108,7 @@ SELECT
   organization_id,
   team_id,
   user_id,
+  is_sub_key,
   allowed_models,
   max_budget_usd,
   rpm_limit,
@@ -122,6 +127,7 @@ SELECT
   organization_id,
   team_id,
   user_id,
+  is_sub_key,
   allowed_models,
   max_budget_usd,
   rpm_limit,

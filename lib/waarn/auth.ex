@@ -8,6 +8,11 @@ defmodule Waarn.Auth do
 
   @table :waarn_auth_store
   @user_roles ~w(member org_admin global_admin)
+  @sub_key_assignment_fields [:user_id, :team_id, :organization_id]
+  @sub_key_prefix "sk-waarn-sub-"
+  @key_prefix "sk-waarn-"
+  @secret_bytes 24
+  @encoded_secret_bytes 32
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -96,9 +101,18 @@ defmodule Waarn.Auth do
   def authenticate_admin(token) do
     if auth_required?() do
       case authenticate(token) do
-        {:ok, %{type: :master} = principal} -> {:ok, principal}
-        {:ok, _} -> {:error, :forbidden}
-        error -> error
+        {:ok, %{type: :master} = principal} ->
+          {:ok, principal}
+
+        {:ok, principal} ->
+          cond do
+            not Waarn.StateSync.ready?() -> {:error, :state_sync_unavailable}
+            global_admin?(principal) -> {:ok, principal}
+            true -> {:error, :forbidden}
+          end
+
+        error ->
+          error
       end
     else
       {:ok, %{type: :master, id: "master"}}
@@ -119,33 +133,69 @@ defmodule Waarn.Auth do
   end
 
   def generate_key(params \\ %{}) do
+    attrs = %{
+      organization_id: blank_to_nil(params["organization_id"]),
+      team_id: blank_to_nil(params["team_id"]),
+      user_id: blank_to_nil(params["user_id"]),
+      is_sub_key: false
+    }
+
+    create_key(params, attrs, nil)
+  end
+
+  def generate_sub_key(params, scope) do
+    with true <- Waarn.StateSync.ready?(),
+         {:ok, user_id} <- find_sub_key_user_id(params["user_email"]),
+         {:ok, assignment, max_ttl} <- sub_key_context(user_id),
+         :ok <- authorize_sub_key_target(scope, assignment),
+         :ok <- check_sub_key_placement(params, assignment) do
+      create_key(params, Map.put(assignment, :is_sub_key, true), max_ttl)
+    else
+      false -> {:error, :state_sync_unavailable}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp create_key(params, attrs, max_ttl) do
+    now = DateTime.utc_now()
+    expires_at = parse_datetime(params["expires_at"])
+    allowed_models = List.wrap(params["allowed_models"] || [])
+
     with {:ok, max_budget_usd} <- parse_non_neg_float(params["max_budget_usd"]),
          {:ok, rpm_limit} <- parse_non_neg_int(params["rpm_limit"]),
-         {:ok, tpm_limit} <- parse_non_neg_int(params["tpm_limit"]) do
-      raw_key =
-        "sk-waarn-" <> (:crypto.strong_rand_bytes(24) |> Base.url_encode64(padding: false))
+         {:ok, tpm_limit} <- parse_non_neg_int(params["tpm_limit"]),
+         :ok <-
+           validate_key_creation(
+             attrs.is_sub_key,
+             max_budget_usd,
+             expires_at,
+             allowed_models,
+             now,
+             max_ttl
+           ) do
+      prefix = if attrs.is_sub_key, do: @sub_key_prefix, else: @key_prefix
 
-      key_prefix = String.slice(raw_key, 0, 12)
+      raw_key =
+        prefix <> Base.url_encode64(:crypto.strong_rand_bytes(@secret_bytes), padding: false)
+
+      key_prefix = binary_part(raw_key, 0, byte_size(prefix) + 3)
       key_hash = hash_key(raw_key)
-      now = DateTime.utc_now()
       id = Ecto.UUID.generate()
 
-      record = %{
-        id: id,
-        type: :virtual_key,
-        key_prefix: key_prefix,
-        key_hash: key_hash,
-        organization_id: blank_to_nil(params["organization_id"]),
-        team_id: blank_to_nil(params["team_id"]),
-        user_id: blank_to_nil(params["user_id"]),
-        allowed_models: List.wrap(params["allowed_models"] || []),
-        max_budget_usd: max_budget_usd,
-        rpm_limit: rpm_limit,
-        tpm_limit: tpm_limit,
-        expires_at: parse_datetime(params["expires_at"]),
-        inserted_at: now,
-        updated_at: now
-      }
+      record =
+        Map.merge(attrs, %{
+          id: id,
+          type: :virtual_key,
+          key_prefix: key_prefix,
+          key_hash: key_hash,
+          allowed_models: allowed_models,
+          max_budget_usd: max_budget_usd,
+          rpm_limit: rpm_limit,
+          tpm_limit: tpm_limit,
+          expires_at: expires_at,
+          inserted_at: now,
+          updated_at: now
+        })
 
       with :ok <-
              persist_sync(fn ->
@@ -154,9 +204,108 @@ defmodule Waarn.Auth do
         :ets.insert(@table, {{:key, key_hash}, record})
         :ets.insert(@table, {{:key_id, id}, key_hash})
         Waarn.Cluster.broadcast({:key_upsert, record})
-        Audit.log("key.create", %{key_id: id, prefix: key_prefix})
+
+        Audit.log("key.create", %{
+          key_id: id,
+          prefix: key_prefix,
+          user_id: record.user_id,
+          sub_key: record.is_sub_key
+        })
+
         {:ok, Map.put(record, :key, raw_key)}
       end
+    end
+  end
+
+  defp find_sub_key_user_id(value) do
+    case blank_to_nil(value) do
+      email when is_binary(email) ->
+        normalized = String.downcase(email)
+
+        case Enum.filter(list_users(), &(String.downcase(&1.email) == normalized)) do
+          [%{id: id}] -> {:ok, id}
+          _ -> {:error, :not_found}
+        end
+
+      _ ->
+        {:error, :invalid_sub_key_user}
+    end
+  end
+
+  defp authorize_sub_key_target(:all, _assignment), do: :ok
+
+  defp authorize_sub_key_target({:organization, id}, %{organization_id: id}) when is_binary(id),
+    do: :ok
+
+  defp authorize_sub_key_target(_scope, _assignment), do: {:error, :forbidden}
+
+  defp check_sub_key_placement(params, assignment) do
+    if Enum.all?([:organization_id, :team_id], fn field ->
+         key = Atom.to_string(field)
+         not Map.has_key?(params, key) or blank_to_nil(params[key]) == assignment[field]
+       end) do
+      :ok
+    else
+      {:error, :invalid_sub_key_assignment}
+    end
+  end
+
+  defp sub_key_context(user_id) do
+    with %{team_id: team_id} <- get_user(user_id),
+         {:ok, team} <- sub_key_scope_record(team_id, &get_team/1),
+         org_id = team[:organization_id],
+         {:ok, org} <- sub_key_scope_record(org_id, &get_organization/1) do
+      max_ttl =
+        Enum.min(
+          Enum.reject([team[:max_sub_key_ttl_seconds], org[:max_sub_key_ttl_seconds]], &is_nil/1),
+          fn -> nil end
+        )
+
+      {:ok, %{user_id: user_id, team_id: team_id, organization_id: org_id}, max_ttl}
+    else
+      nil -> {:error, :not_found}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp sub_key_scope_record(nil, _lookup), do: {:ok, %{}}
+
+  defp sub_key_scope_record(id, lookup) do
+    case lookup.(id) do
+      nil -> {:error, :invalid_sub_key_assignment}
+      record -> {:ok, record}
+    end
+  end
+
+  defp validate_key_creation(false, _budget, _expires_at, _models, _now, _max_ttl), do: :ok
+
+  defp validate_key_creation(true, budget, expires_at, models, now, max_ttl) do
+    with :ok <- validate_sub_key_budget(budget),
+         :ok <- validate_sub_key_models(models) do
+      validate_sub_key_expiration(expires_at, now, now, max_ttl)
+    end
+  end
+
+  defp validate_sub_key_budget(nil), do: {:error, :sub_key_budget_required}
+  defp validate_sub_key_budget(_budget), do: :ok
+
+  defp validate_sub_key_models(models) do
+    if Enum.all?(models, &is_binary/1), do: :ok, else: {:error, :invalid_key_models}
+  end
+
+  defp validate_sub_key_expiration(nil, _now, _issued_at, _max_ttl),
+    do: {:error, :invalid_sub_key_expiration}
+
+  defp validate_sub_key_expiration(expires_at, now, issued_at, max_ttl) do
+    cond do
+      DateTime.compare(expires_at, now) != :gt ->
+        {:error, :invalid_sub_key_expiration}
+
+      max_ttl && DateTime.compare(expires_at, DateTime.add(issued_at, max_ttl, :second)) == :gt ->
+        {:error, {:sub_key_lifetime_exceeded, max_ttl}}
+
+      true ->
+        :ok
     end
   end
 
@@ -208,7 +357,8 @@ defmodule Waarn.Auth do
         |> maybe_update(:expires_at, params, "expires_at", &parse_datetime/1)
         |> Map.put(:updated_at, DateTime.utc_now())
 
-      with :ok <-
+      with :ok <- validate_key_update(record, updated),
+           :ok <-
              persist_sync(fn ->
                AuthQueries.update_api_key(dump_uuids(Map.delete(updated, :type)))
              end) do
@@ -217,6 +367,42 @@ defmodule Waarn.Auth do
         Audit.log("key.update", %{key_id: record.id, prefix: record.key_prefix})
         {:ok, updated}
       end
+    end
+  end
+
+  defp validate_key_update(%{is_sub_key: true} = record, updated) do
+    with :ok <- check_unchanged_assignment(record, updated),
+         {:ok, max_ttl} <- sub_key_lifetime(record),
+         :ok <- validate_sub_key_budget(updated.max_budget_usd),
+         :ok <- validate_sub_key_models(updated.allowed_models) do
+      if updated.expires_at == record.expires_at do
+        :ok
+      else
+        validate_sub_key_expiration(
+          updated.expires_at,
+          updated.updated_at,
+          record.inserted_at,
+          max_ttl
+        )
+      end
+    end
+  end
+
+  defp validate_key_update(_record, _updated), do: :ok
+
+  defp check_unchanged_assignment(record, updated) do
+    if Map.take(record, @sub_key_assignment_fields) ==
+         Map.take(updated, @sub_key_assignment_fields),
+       do: :ok,
+       else: {:error, :invalid_sub_key_assignment}
+  end
+
+  defp sub_key_lifetime(record) do
+    assignment = Map.take(record, @sub_key_assignment_fields)
+
+    case sub_key_context(record.user_id) do
+      {:ok, ^assignment, max_ttl} -> {:ok, max_ttl}
+      _ -> {:error, :invalid_sub_key_assignment}
     end
   end
 
@@ -396,13 +582,15 @@ defmodule Waarn.Auth do
   end
 
   def create_organization(params) do
-    with {:ok, max_budget_usd} <- parse_non_neg_float(params["max_budget_usd"]) do
+    with {:ok, max_budget_usd} <- parse_non_neg_float(params["max_budget_usd"]),
+         {:ok, max_sub_key_ttl_seconds} <- parse_sub_key_ttl(params) do
       now = DateTime.utc_now()
 
       org = %{
         id: Ecto.UUID.generate(),
         name: non_empty_string(params["name"], "default"),
         max_budget_usd: max_budget_usd,
+        max_sub_key_ttl_seconds: max_sub_key_ttl_seconds,
         budget_reset_at: parse_datetime(params["budget_reset_at"]),
         inserted_at: now,
         updated_at: now
@@ -424,11 +612,14 @@ defmodule Waarn.Auth do
 
       org ->
         with {:ok, max_budget_usd} <-
-               maybe_parse_non_neg_float(params, "max_budget_usd", org.max_budget_usd) do
+               maybe_parse_non_neg_float(params, "max_budget_usd", org.max_budget_usd),
+             {:ok, max_sub_key_ttl_seconds} <-
+               parse_sub_key_ttl(params, org[:max_sub_key_ttl_seconds]) do
           updated =
             org
             |> maybe_update(:name, params, "name", &non_empty_string(&1, org.name))
             |> Map.put(:max_budget_usd, max_budget_usd)
+            |> Map.put(:max_sub_key_ttl_seconds, max_sub_key_ttl_seconds)
             |> maybe_update(:budget_reset_at, params, "budget_reset_at", &parse_datetime/1)
             |> Map.put(:updated_at, DateTime.utc_now())
 
@@ -487,7 +678,8 @@ defmodule Waarn.Auth do
   def create_team(params) do
     with {:ok, max_budget_usd} <- parse_non_neg_float(params["max_budget_usd"]),
          {:ok, rpm_limit} <- parse_non_neg_int(params["rpm_limit"]),
-         {:ok, tpm_limit} <- parse_non_neg_int(params["tpm_limit"]) do
+         {:ok, tpm_limit} <- parse_non_neg_int(params["tpm_limit"]),
+         {:ok, max_sub_key_ttl_seconds} <- parse_sub_key_ttl(params) do
       now = DateTime.utc_now()
 
       team = %{
@@ -495,6 +687,7 @@ defmodule Waarn.Auth do
         organization_id: blank_to_nil(params["organization_id"]),
         name: non_empty_string(params["name"], "default"),
         max_budget_usd: max_budget_usd,
+        max_sub_key_ttl_seconds: max_sub_key_ttl_seconds,
         rpm_limit: rpm_limit,
         tpm_limit: tpm_limit,
         inserted_at: now,
@@ -516,15 +709,21 @@ defmodule Waarn.Auth do
         {:error, :not_found}
 
       team ->
-        with {:ok, max_budget_usd} <-
+        organization_id = blank_to_nil(Map.get(params, "organization_id", team.organization_id))
+
+        with :ok <- validate_team_organization(team.id, organization_id),
+             {:ok, max_budget_usd} <-
                maybe_parse_non_neg_float(params, "max_budget_usd", team.max_budget_usd),
              {:ok, rpm_limit} <- maybe_parse_non_neg_int(params, "rpm_limit", team.rpm_limit),
-             {:ok, tpm_limit} <- maybe_parse_non_neg_int(params, "tpm_limit", team.tpm_limit) do
+             {:ok, tpm_limit} <- maybe_parse_non_neg_int(params, "tpm_limit", team.tpm_limit),
+             {:ok, max_sub_key_ttl_seconds} <-
+               parse_sub_key_ttl(params, team[:max_sub_key_ttl_seconds]) do
           updated =
             team
             |> maybe_update(:organization_id, params, "organization_id", &blank_to_nil/1)
             |> maybe_update(:name, params, "name", &non_empty_string(&1, team.name))
             |> Map.put(:max_budget_usd, max_budget_usd)
+            |> Map.put(:max_sub_key_ttl_seconds, max_sub_key_ttl_seconds)
             |> Map.put(:rpm_limit, rpm_limit)
             |> Map.put(:tpm_limit, tpm_limit)
             |> Map.put(:updated_at, DateTime.utc_now())
@@ -585,8 +784,11 @@ defmodule Waarn.Auth do
   def create_user(params) do
     email = String.trim(to_string(params["email"] || ""))
 
+    team_id = blank_to_nil(params["team_id"])
+
     with :ok <- validate_unique_email(email, nil),
          {:ok, role} <- parse_user_role(params, "member"),
+         :ok <- validate_role_placement(role, team_id),
          {:ok, max_budget_usd} <- parse_non_neg_float(params["max_budget_usd"]) do
       now = DateTime.utc_now()
 
@@ -620,8 +822,11 @@ defmodule Waarn.Auth do
             do: non_empty_string(params["email"], user.email),
             else: user.email
 
+        team_id = blank_to_nil(Map.get(params, "team_id", user.team_id))
+
         with :ok <- validate_unique_email(next_email, id),
              {:ok, role} <- parse_user_role(params, user.role),
+             :ok <- validate_role_placement(role, team_id),
              {:ok, max_budget_usd} <-
                maybe_parse_non_neg_float(params, "max_budget_usd", user.max_budget_usd) do
           updated =
@@ -679,10 +884,66 @@ defmodule Waarn.Auth do
   def get_user(nil), do: nil
   def get_user(id), do: identity(:user, id)
 
-  def hash_key(raw_key) do
-    :crypto.hash(:sha256, raw_key)
-    |> Base.encode16(case: :lower)
+  def global_admin?(%{is_sub_key: true}), do: false
+
+  def global_admin?(%{type: :virtual_key, user_id: user_id}) when is_binary(user_id) do
+    case get_user(user_id) do
+      %{role: "global_admin", team_id: nil} ->
+        true
+
+      %{role: "global_admin", team_id: team_id} ->
+        match?(%{organization_id: nil}, get_team(team_id))
+
+      _ ->
+        false
+    end
   end
+
+  def global_admin?(_principal), do: false
+
+  def organization_admin_id(%{is_sub_key: true}), do: nil
+
+  def organization_admin_id(%{type: :virtual_key, user_id: user_id}) do
+    with %{role: "org_admin"} = user <- get_user(user_id),
+         org_id when is_binary(org_id) <- user_organization_id(user),
+         %{} <- get_organization(org_id) do
+      org_id
+    else
+      _ -> nil
+    end
+  end
+
+  def organization_admin_id(_principal), do: nil
+
+  def user_organization_id(%{team_id: team_id}) do
+    case get_team(team_id) do
+      %{organization_id: id} -> id
+      _ -> nil
+    end
+  end
+
+  defp validate_role_placement("global_admin", team_id) do
+    if user_organization_id(%{team_id: team_id}),
+      do: {:error, :global_admin_requires_no_org},
+      else: :ok
+  end
+
+  defp validate_role_placement(_role, _team_id), do: :ok
+
+  defp validate_team_organization(_team_id, nil), do: :ok
+
+  defp validate_team_organization(team_id, _organization_id) do
+    if Enum.any?(list_users(), &(&1.team_id == team_id and &1.role == "global_admin")),
+      do: {:error, :global_admin_requires_no_org},
+      else: :ok
+  end
+
+  def hash_key(<<@sub_key_prefix, _::binary-size(@encoded_secret_bytes)>> = raw_key),
+    do: "sub-key:" <> key_digest(raw_key)
+
+  def hash_key(raw_key), do: key_digest(raw_key)
+
+  defp key_digest(value), do: Base.encode16(:crypto.hash(:sha256, value), case: :lower)
 
   defp constant_time_equal?(a, b) when is_binary(a) and is_binary(b) do
     Plug.Crypto.secure_compare(:crypto.hash(:sha256, a), :crypto.hash(:sha256, b))
@@ -723,15 +984,25 @@ defmodule Waarn.Auth do
     end
   end
 
-  defp validate_key(%{expires_at: %DateTime{} = expires_at} = record) do
-    if DateTime.compare(DateTime.utc_now(), expires_at) == :gt do
-      {:error, :api_key_expired}
-    else
-      {:ok, record}
+  defp validate_key(%{is_sub_key: true} = record) do
+    case sub_key_lifetime(record) do
+      {:ok, _max_ttl} -> validate_key_expiry(record)
+      {:error, _reason} -> {:error, :invalid_api_key}
     end
   end
 
-  defp validate_key(record), do: {:ok, record}
+  defp validate_key(record), do: validate_key_expiry(record)
+
+  defp validate_key_expiry(%{expires_at: %DateTime{} = expires_at} = record) do
+    if DateTime.compare(expires_at, DateTime.utc_now()) == :gt do
+      {:ok, record}
+    else
+      {:error, :api_key_expired}
+    end
+  end
+
+  defp validate_key_expiry(%{is_sub_key: true}), do: {:error, :invalid_api_key}
+  defp validate_key_expiry(record), do: {:ok, record}
 
   defp persist_sync(fun) do
     if repo_started?() do
@@ -826,6 +1097,14 @@ defmodule Waarn.Auth do
       parse_non_neg_int(Map.get(params, key))
     else
       {:ok, current}
+    end
+  end
+
+  defp parse_sub_key_ttl(params, current \\ nil) do
+    case parse_non_neg_int(blank_to_nil(Map.get(params, "max_sub_key_ttl_seconds", current))) do
+      {:ok, nil} -> {:ok, nil}
+      {:ok, seconds} when seconds in 1..2_147_483_647 -> {:ok, seconds}
+      _ -> {:error, :invalid_sub_key_ttl}
     end
   end
 

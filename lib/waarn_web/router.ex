@@ -14,6 +14,10 @@ defmodule WaarnWeb.Router do
     plug WaarnWeb.Plugs.AuthPlug, mode: :admin
   end
 
+  pipeline :user_admin_auth do
+    plug WaarnWeb.Plugs.AuthPlug, mode: :user_admin
+  end
+
   scope "/" do
     pipe_through :api
 
@@ -63,16 +67,21 @@ defmodule WaarnWeb.Router do
     post "/team/update", AdminController, :update_team
     post "/team/delete", AdminController, :delete_team
 
-    post "/user/new", AdminController, :create_user
-    get "/user/list", AdminController, :list_users
-    post "/user/update", AdminController, :update_user
-    post "/user/delete", AdminController, :delete_user
+    post "/credentials/set", AdminController, :set_credential
+    get "/credentials/list", AdminController, :list_credentials
+    post "/credentials/delete", AdminController, :delete_credential
+  end
+
+  scope "/", WaarnWeb do
+    pipe_through [:api, :user_admin_auth]
 
     get "/spend/logs", AdminController, :spend_logs
     get "/spend/summary", AdminController, :spend_summary
 
-    post "/credentials/set", AdminController, :set_credential
-    get "/credentials/list", AdminController, :list_credentials
-    post "/credentials/delete", AdminController, :delete_credential
+    post "/key/sub-key/generate", AdminController, :generate_sub_key
+    post "/user/new", AdminController, :create_user
+    get "/user/list", AdminController, :list_users
+    post "/user/update", AdminController, :update_user
+    post "/user/delete", AdminController, :delete_user
   end
 end

@@ -160,27 +160,6 @@ defmodule WaarnWeb.AdminUITest do
     assert Auth.list_keys() == []
   end
 
-  test "creates org, team, and user in AccessLive", %{conn: conn} do
-    {:ok, view, _html} = live(conn, "/access")
-
-    view
-    |> form("form[phx-submit='create_org']", %{"name" => "Acme", "max_budget_usd" => "100"})
-    |> render_submit()
-
-    view
-    |> form("form[phx-submit='create_team']", %{"name" => "Core"})
-    |> render_submit()
-
-    html =
-      view
-      |> form("form[phx-submit='create_user']", %{"email" => "eng@acme.test"})
-      |> render_submit()
-
-    assert html =~ "Acme"
-    assert html =~ "Core"
-    assert html =~ "eng@acme.test"
-  end
-
   test "resets cooldown and runs playground in ModelsLive", %{conn: conn} do
     bypass = Bypass.open()
 
@@ -254,111 +233,453 @@ defmodule WaarnWeb.AdminUITest do
            ] = Config.guardrails()
   end
 
-  test "supports full CRUD for orgs, teams, and users in AccessLive", %{conn: conn} do
-    {:ok, view, _html} = live(conn, "/access")
+  test "team search and pagination remain available for empty and scoped lists", %{conn: conn} do
+    {:ok, org} = Auth.create_organization(%{"name" => "Acme"})
+    {:ok, other_org} = Auth.create_organization(%{"name" => "Other"})
+    org_path = "/access/organizations/#{org.id}"
 
-    refute has_element?(view, "#user-role option[value='admin']")
+    {:ok, empty_view, html} = live(conn, org_path)
+    assert html =~ "No teams in this organization yet."
+    assert html =~ "Showing 0 results"
+    assert html =~ "Page 1 / 1"
+    assert has_element?(empty_view, "#access-search-form input[name='search']")
+    assert has_element?(empty_view, "form.per-page-form")
+
+    teams =
+      for n <- 1..26 do
+        {:ok, team} =
+          Auth.create_team(%{
+            "name" => "Team #{String.pad_leading(to_string(n), 2, "0")}",
+            "organization_id" => org.id
+          })
+
+        team
+      end
+
+    {:ok, _outside} = Auth.create_team(%{"name" => "Outside", "organization_id" => other_org.id})
+    {:ok, view, html} = live(conn, org_path)
+    assert html =~ "Showing 1–25 of 26"
+    assert html =~ "Team 01"
+    refute html =~ "Team 26"
+    refute html =~ "Outside"
+
+    html = view |> element("button[phx-click='page'][phx-value-page='2']") |> render_click()
+    assert html =~ "Showing 26–26 of 26"
+    assert html =~ "Team 26"
+    refute html =~ "Team 01"
+
+    html = view |> form("#access-search-form", %{"search" => "  TEAM 01  "}) |> render_change()
+    assert html =~ "Showing 1–1 of 1"
+    assert html =~ "Team 01"
+    assert html =~ "Page 1 / 1"
+
+    html = view |> form("#access-search-form", %{"search" => "Outside"}) |> render_change()
+    assert html =~ "No teams match your search."
+    assert html =~ "Showing 0 results"
+    assert has_element?(view, "form.per-page-form")
+
+    view |> form("#access-search-form", %{"search" => ""}) |> render_change()
+    html = view |> form("form.per-page-form", %{"per_page" => "50"}) |> render_change()
+    assert html =~ "Showing 1–26 of 26"
+    assert html =~ "Page 1 / 1"
+
+    view |> form("form.per-page-form", %{"per_page" => "25"}) |> render_change()
+    view |> element("button[phx-click='page'][phx-value-page='2']") |> render_click()
+    last_team = List.last(teams)
+
+    html =
+      view
+      |> element("button[phx-click='delete'][phx-value-id='#{last_team.id}']")
+      |> render_click()
+
+    assert html =~ "Showing 1–25 of 25"
+    assert html =~ "Page 1 / 1"
+
+    first_team = hd(teams)
+    view |> form("#access-search-form", %{"search" => "Team 01"}) |> render_change()
+    view |> element("a[href='#{org_path}/teams/#{first_team.id}']") |> render_click()
+    assert_patch(view, "#{org_path}/teams/#{first_team.id}")
+    assert has_element?(view, "#access-search[value='']")
+    assert render(view) =~ "No users in this team yet."
+    assert render(view) =~ "Showing 0 results"
+  end
+
+  test "user search and pagination respect team and top-level scopes and link to usage", %{
+    conn: conn
+  } do
+    {:ok, org} = Auth.create_organization(%{"name" => "Acme"})
+    {:ok, team} = Auth.create_team(%{"name" => "Core", "organization_id" => org.id})
+    {:ok, other_team} = Auth.create_team(%{"name" => "Other", "organization_id" => org.id})
+
+    {:ok, outside} =
+      Auth.create_user(%{"email" => "outside@example.test", "team_id" => other_team.id})
+
+    {:ok, top_level} = Auth.create_user(%{"email" => "global@example.test"})
+
+    users =
+      for n <- 1..26 do
+        {:ok, user} =
+          Auth.create_user(%{
+            "email" => "user#{String.pad_leading(to_string(n), 2, "0")}@example.test",
+            "team_id" => team.id
+          })
+
+        user
+      end
+
+    {:ok, view, html} = live(conn, "/access/organizations/#{org.id}/teams/#{team.id}")
+    assert html =~ "Showing 1–25 of 26"
+    refute html =~ outside.email
+    refute html =~ top_level.email
+    first_user = hd(users)
+    assert has_element?(view, "a[href='/access/users/#{first_user.id}/usage']", first_user.email)
+    refute has_element?(view, "a[href='/access/users/#{first_user.id}/usage'][data-phx-link]")
+
+    view |> element("button[phx-click='page'][phx-value-page='2']") |> render_click()
+    last_user = List.last(users)
+    assert has_element?(view, "a[href='/access/users/#{last_user.id}/usage']", last_user.email)
+    refute has_element?(view, "a[href='/access/users/#{first_user.id}/usage']")
+
+    html = view |> form("#access-search-form", %{"search" => "USER01@EXAMPLE"}) |> render_change()
+    assert html =~ "Showing 1–1 of 1"
+    assert html =~ "Page 1 / 1"
+    assert has_element?(view, "a[href='/access/users/#{first_user.id}/usage']")
+
+    html = view |> form("#access-search-form", %{"search" => outside.email}) |> render_change()
+    assert html =~ "No users match your search."
+    assert html =~ "Showing 0 results"
+    assert has_element?(view, "form.per-page-form")
+
+    view |> form("#access-search-form", %{"search" => ""}) |> render_change()
+    view |> element("button[phx-click='page'][phx-value-page='2']") |> render_click()
+
+    html =
+      view
+      |> element("button[phx-click='delete'][phx-value-id='#{last_user.id}']")
+      |> render_click()
+
+    assert html =~ "Showing 1–25 of 25"
+    assert html =~ "Page 1 / 1"
+
+    {:ok, top_view, html} = live(conn, "/access/users")
+    assert html =~ "Showing 1–1 of 1"
+    refute html =~ first_user.email
+
+    assert has_element?(
+             top_view,
+             "a[href='/access/users/#{top_level.id}/usage']",
+             top_level.email
+           )
+
+    html =
+      top_view |> form("#access-search-form", %{"search" => first_user.email}) |> render_change()
+
+    assert html =~ "No users match your search."
+    assert html =~ "Showing 0 results"
+  end
+
+  test "organization admins sign in and manage only users within their organization", %{
+    conn: conn
+  } do
+    Auth.put_master_key("sk-admin-secret")
+    {:ok, org} = Auth.create_organization(%{"name" => "Acme"})
+    {:ok, other_org} = Auth.create_organization(%{"name" => "Other"})
+    {:ok, admin_team} = Auth.create_team(%{"organization_id" => org.id, "name" => "Admin Team"})
+    {:ok, team} = Auth.create_team(%{"organization_id" => org.id, "name" => "Engineering"})
+
+    {:ok, other_team} =
+      Auth.create_team(%{"organization_id" => other_org.id, "name" => "Other Team"})
+
+    {:ok, admin} =
+      Auth.create_user(%{
+        "email" => "admin@acme.test",
+        "team_id" => admin_team.id,
+        "role" => "org_admin"
+      })
+
+    {:ok, other_user} =
+      Auth.create_user(%{"email" => "outside@example.test", "team_id" => other_team.id})
+
+    {:ok, %{key: key}} = Auth.generate_key(%{"user_id" => admin.id})
+    login = post(conn, "/login", %{"master_key" => key})
+    assert redirected_to(login) == "/access"
+    conn = recycle(login)
+    org_path = "/access/organizations/#{org.id}"
+    team_path = "#{org_path}/teams/#{team.id}"
+
+    assert {:error, {:live_redirect, %{to: ^org_path}}} = live(conn, "/access")
+
+    assert {:error, {:live_redirect, %{to: ^org_path}}} =
+             live(conn, "/access/users?organization_id=#{org.id}")
+
+    assert {:error, {:live_redirect, %{to: ^org_path}}} =
+             live(conn, "/access/organizations/#{other_org.id}/teams/#{other_team.id}")
+
+    assert {:error, {:redirect, %{to: "/access"}}} = live(conn, "/keys")
+
+    {:ok, view, _html} = live(conn, org_path)
+    assert has_element?(view, "#access-search-form")
+    assert has_element?(view, "form.per-page-form")
+    html = view |> form("#access-search-form", %{"search" => other_team.name}) |> render_change()
+    assert html =~ "No teams match your search."
+    assert html =~ "Showing 0 results"
+    view |> form("#access-search-form", %{"search" => ""}) |> render_change()
+    refute has_element?(view, "#team-form-new, button[phx-click='edit']")
+    assert render_click(view, "delete", %{"id" => team.id}) =~ "can only manage users"
+    assert Auth.get_team(team.id) == team
+
+    view |> element("a[href='#{team_path}']") |> render_click()
+    assert_patch(view, team_path)
+    refute has_element?(view, "#user-role option[value='global_admin']")
+    assert render_click(view, "delete", %{"id" => other_user.id}) =~ "Record not found"
+    assert Auth.get_user(other_user.id) == other_user
+
+    view |> form("#user-form-new", %{"email" => "engineer@acme.test"}) |> render_submit()
+    user = Enum.find(Auth.list_users(), &(&1.email == "engineer@acme.test"))
+    assert user.team_id == team.id
+    assert has_element?(view, "a[href='/access/users/#{user.id}/usage']", user.email)
+    refute has_element?(view, "a[href='/access/users/#{user.id}/usage'][data-phx-link]")
+    html = view |> form("#access-search-form", %{"search" => other_user.email}) |> render_change()
+    assert html =~ "No users match your search."
+    assert html =~ "Showing 0 results"
+    view |> form("#access-search-form", %{"search" => ""}) |> render_change()
+
+    view |> element("button[phx-click='edit'][phx-value-id='#{user.id}']") |> render_click()
+    view |> form("#user-form-#{user.id}", %{"email" => "lead@acme.test"}) |> render_submit()
+    assert Auth.get_user(user.id).email == "lead@acme.test"
+
+    view |> element("button[phx-click='delete'][phx-value-id='#{user.id}']") |> render_click()
+    assert is_nil(Auth.get_user(user.id))
+
+    assert :ok = Auth.delete_key(key)
+
+    assert {:error, {:redirect, %{to: "/login"}}} =
+             render_submit(view, "create", %{"email" => "blocked@acme.test"})
+
+    refute Enum.any?(Auth.list_users(), &(&1.email == "blocked@acme.test"))
+  end
+
+  test "manages organizations, teams, and users on separate Access pages", %{conn: conn} do
+    {:ok, view, _html} = live(conn, "/access")
+    refute has_element?(view, "#team-form-new, #user-form-new")
 
     view
-    |> form("form[phx-submit='create_org']", %{"name" => "Acme", "max_budget_usd" => "100"})
+    |> form("#org-form-new", %{
+      "name" => "Acme",
+      "max_budget_usd" => "100",
+      "max_sub_key_ttl_seconds" => "86400"
+    })
     |> render_submit()
 
     [org] = Auth.list_organizations()
+    assert org.max_sub_key_ttl_seconds == 86_400
+
+    view |> element("button[phx-click='edit'][phx-value-id='#{org.id}']") |> render_click()
 
     view
-    |> element("button[phx-click='edit_org'][phx-value-id='#{org.id}']")
-    |> render_click()
+    |> form("#org-form-#{org.id}", %{"name" => "Acme Global", "max_budget_usd" => "250.5"})
+    |> render_submit()
 
-    updated_org_html =
-      view
-      |> form("form[phx-submit='update_org']", %{
-        "name" => "Acme Global",
-        "max_budget_usd" => "250.5"
-      })
-      |> render_submit()
-
-    assert updated_org_html =~ "Acme Global"
     assert Auth.get_organization(org.id).max_budget_usd == 250.5
 
+    org_path = "/access/organizations/#{org.id}"
+    view |> element("a[href='#{org_path}']", "Manage teams") |> render_click()
+    assert_patch(view, org_path)
+    assert has_element?(view, "h1", "Acme Global")
+    refute has_element?(view, "#org-form-new, #user-form-new, [name='organization_id']")
+
     view
-    |> form("form[phx-submit='create_team']", %{
-      "name" => "Core",
-      "organization_id" => org.id,
-      "max_budget_usd" => "50",
-      "rpm_limit" => "60",
-      "tpm_limit" => "50000"
-    })
+    |> form("#team-form-new", %{"name" => "Core", "rpm_limit" => "60", "tpm_limit" => "50000"})
     |> render_submit()
 
     [team] = Auth.list_teams()
+    assert team.organization_id == org.id
+
+    view |> element("button[phx-click='edit'][phx-value-id='#{team.id}']") |> render_click()
 
     view
-    |> element("button[phx-click='edit_team'][phx-value-id='#{team.id}']")
-    |> render_click()
-
-    updated_team_html =
-      view
-      |> form("form[phx-submit='update_team']", %{
-        "name" => "Platform Eng",
-        "organization_id" => org.id,
-        "rpm_limit" => "120"
-      })
-      |> render_submit()
-
-    assert updated_team_html =~ "Platform Eng"
-    assert Auth.get_team(team.id).rpm_limit == 120
-
-    view
-    |> form("form[phx-submit='create_user']", %{
-      "email" => "eng@acme.test",
-      "team_id" => team.id,
-      "role" => "org_admin",
-      "max_budget_usd" => "20"
+    |> form("#team-form-#{team.id}", %{
+      "name" => "Platform Eng",
+      "rpm_limit" => "120",
+      "max_sub_key_ttl_seconds" => "3600"
     })
+    |> render_submit()
+
+    assert %{rpm_limit: 120, max_sub_key_ttl_seconds: 3600} = Auth.get_team(team.id)
+
+    team_path = "#{org_path}/teams/#{team.id}"
+    view |> element("a[href='#{team_path}']", "Manage users") |> render_click()
+    assert_patch(view, team_path)
+    assert has_element?(view, "h1", "Platform Eng")
+    refute has_element?(view, "#org-form-new, #team-form-new, [name='team_id']")
+    refute has_element?(view, "#user-role option[value='admin']")
+    refute has_element?(view, "#user-role option[value='global_admin']")
+
+    assert render_submit(view, "create", %{
+             "email" => "blocked@acme.test",
+             "role" => "global_admin"
+           }) =~
+             "Global admins cannot belong to an organization"
+
+    view
+    |> form("#user-form-new", %{"email" => "eng@acme.test", "role" => "org_admin"})
     |> render_submit()
 
     [user] = Auth.list_users()
     assert user.role == "org_admin"
     assert user.team_id == team.id
+    assert has_element?(view, "tbody td:nth-child(2)", ~r/^Organization Admin$/)
 
-    view
-    |> element("button[phx-click='edit_user'][phx-value-id='#{user.id}']")
-    |> render_click()
-
+    view |> element("button[phx-click='edit'][phx-value-id='#{user.id}']") |> render_click()
     assert has_element?(view, "#user-role option[value='org_admin'][selected]")
 
-    updated_user_html =
-      view
-      |> form("form[phx-submit='update_user']", %{
-        "email" => "lead@acme.test",
-        "team_id" => team.id,
-        "role" => "global_admin",
-        "max_budget_usd" => "75"
-      })
-      |> render_submit()
-
-    assert updated_user_html =~ "lead@acme.test"
-    assert Auth.get_user(user.id).role == "global_admin"
-    assert Auth.get_user(user.id).max_budget_usd == 75.0
-
     view
-    |> element("button[phx-click='edit_user'][phx-value-id='#{user.id}']")
-    |> render_click()
+    |> form("#user-form-#{user.id}", %{
+      "email" => "lead@acme.test",
+      "role" => "member",
+      "max_budget_usd" => "75"
+    })
+    |> render_submit()
 
-    assert has_element?(view, "#user-role option[value='global_admin'][selected]")
+    assert %{email: "lead@acme.test", role: "member", max_budget_usd: 75.0} =
+             Auth.get_user(user.id)
 
-    view
-    |> element("button[phx-click='delete_user'][phx-value-id='#{user.id}']")
-    |> render_click()
+    assert has_element?(view, "tbody td:nth-child(2)", ~r/^Member$/)
 
+    view |> element("button[phx-click='delete'][phx-value-id='#{user.id}']") |> render_click()
+    assert render(view) =~ "No users in this team yet."
     assert Auth.list_users() == []
 
-    view
-    |> element("button[phx-click='delete_org'][phx-value-id='#{org.id}']")
-    |> render_click()
-
-    assert Auth.list_organizations() == []
+    view |> element("nav a[href='#{org_path}']") |> render_click()
+    assert_patch(view, org_path)
+    view |> element("button[phx-click='delete'][phx-value-id='#{team.id}']") |> render_click()
     assert Auth.list_teams() == []
+
+    view |> element("nav[aria-label='Access breadcrumb'] a[href='/access']") |> render_click()
+    assert_patch(view, "/access")
+    view |> element("button[phx-click='delete'][phx-value-id='#{org.id}']") |> render_click()
+    assert Auth.list_organizations() == []
+  end
+
+  test "manages global admins separately and rejects moving them into an organization", %{
+    conn: conn
+  } do
+    {:ok, org} = Auth.create_organization(%{"name" => "Acme"})
+    {:ok, team} = Auth.create_team(%{"name" => "Core", "organization_id" => org.id})
+    {:ok, member} = Auth.create_user(%{"email" => "member@acme.test", "team_id" => team.id})
+
+    {:ok, view, _html} = live(conn, "/access")
+    view |> element("a", "Manage top-level users") |> render_click()
+    assert_patch(view, "/access/users")
+    refute render(view) =~ member.email
+
+    html =
+      view
+      |> form("#user-form-new", %{"email" => "admin@example.test", "role" => "global_admin"})
+      |> render_submit()
+
+    assert html =~ "admin@example.test"
+    assert has_element?(view, "tbody td:nth-child(2)", ~r/^Global Admin$/)
+    admin = Enum.find(Auth.list_users(), &(&1.role == "global_admin"))
+    assert is_nil(admin.team_id)
+
+    assert {:error, :global_admin_requires_no_org} =
+             Auth.update_user(admin.id, %{"team_id" => team.id})
+
+    assert {:error, :global_admin_requires_no_org} =
+             Auth.update_user(member.id, %{"role" => "global_admin"})
+
+    {:ok, independent_team} = Auth.create_team(%{"name" => "Independent"})
+    assert {:ok, _} = Auth.update_user(admin.id, %{"team_id" => independent_team.id})
+
+    assert {:error, :global_admin_requires_no_org} =
+             Auth.update_team(independent_team.id, %{"organization_id" => org.id})
+  end
+
+  test "scopes Access lists and changes to the parent in the route", %{conn: conn} do
+    {:ok, org} = Auth.create_organization(%{"name" => "Acme"})
+    {:ok, other_org} = Auth.create_organization(%{"name" => "Other Org"})
+
+    {:ok, other_team} =
+      Auth.create_team(%{"name" => "Other Team", "organization_id" => other_org.id})
+
+    {:ok, other_user} =
+      Auth.create_user(%{"email" => "other@example.test", "team_id" => other_team.id})
+
+    org_path = "/access/organizations/#{org.id}"
+
+    {:ok, view, html} = live(conn, org_path)
+    refute html =~ other_team.name
+    assert render_click(view, "edit", %{"id" => other_team.id}) =~ "Record not found on this page"
+
+    assert render_click(view, "delete", %{"id" => other_team.id}) =~
+             "Record not found on this page"
+
+    assert Auth.get_team(other_team.id) == other_team
+
+    assert render_submit(view, "create", %{"name" => "Core", "organization_id" => other_org.id}) =~
+             "Team Core created"
+
+    team = Enum.find(Auth.list_teams(), &(&1.name == "Core"))
+    assert team.organization_id == org.id
+
+    {:ok, view, html} = live(conn, "#{org_path}/teams/#{team.id}")
+    refute html =~ other_user.email
+    assert render_click(view, "edit", %{"id" => other_user.id}) =~ "Record not found on this page"
+
+    assert render_click(view, "delete", %{"id" => other_user.id}) =~
+             "Record not found on this page"
+
+    assert Auth.get_user(other_user.id) == other_user
+
+    assert render_submit(view, "create", %{
+             "email" => "core@example.test",
+             "team_id" => other_team.id
+           }) =~
+             "User core@example.test created"
+
+    user = Enum.find(Auth.list_users(), &(&1.email == "core@example.test"))
+    assert user.team_id == team.id
+
+    view |> element("button[phx-click='edit'][phx-value-id='#{user.id}']") |> render_click()
+
+    assert render_submit(view, "update", %{"record_id" => other_user.id, "role" => "org_admin"}) =~
+             "Record not found on this page"
+
+    assert Auth.get_user(user.id) == user
+
+    render_submit(view, "update", %{
+      "record_id" => user.id,
+      "team_id" => other_team.id,
+      "role" => "org_admin"
+    })
+
+    assert %{team_id: team_id, role: "org_admin"} = Auth.get_user(user.id)
+    assert team_id == team.id
+    assert Auth.get_user(other_user.id) == other_user
+  end
+
+  test "invalid Access routes return to their nearest valid parent", %{conn: conn} do
+    {:ok, org} = Auth.create_organization(%{"name" => "Acme"})
+    {:ok, other_org} = Auth.create_organization(%{"name" => "Other Org"})
+    {:ok, team} = Auth.create_team(%{"name" => "Core", "organization_id" => other_org.id})
+    org_path = "/access/organizations/#{org.id}"
+
+    assert {:error,
+            {:live_redirect, %{to: "/access", flash: %{"error" => "Organization not found"}}}} =
+             live(conn, "/access/organizations/#{Ecto.UUID.generate()}")
+
+    for team_id <- [team.id, Ecto.UUID.generate()] do
+      assert {:error,
+              {:live_redirect,
+               %{to: ^org_path, flash: %{"error" => "Team not found in this organization"}}}} =
+               live(conn, "#{org_path}/teams/#{team_id}")
+    end
+
+    Auth.put_master_key("sk-admin-secret")
+
+    assert {:error, {:redirect, %{to: "/login"}}} = live(conn, org_path)
+    assert {:error, {:redirect, %{to: "/login"}}} = live(conn, "#{org_path}/teams/#{team.id}")
   end
 
   test "edits virtual key limits and scope in KeysLive", %{conn: conn} do
@@ -395,7 +716,8 @@ defmodule WaarnWeb.AdminUITest do
       |> render_submit()
 
     assert updated_html =~ "gpt-4o, claude-sonnet"
-    assert updated_html =~ "OrgA / TeamA / u@orga.test"
+    assert has_element?(view, "tbody td", ~r/OrgA \/ TeamA \/ u@orga\.test/)
+    assert has_element?(view, "tbody a[href='/access/users/#{user.id}/usage']", user.email)
 
     {:ok, refreshed} = Auth.get_key_info(key.id)
     assert refreshed.allowed_models == ["gpt-4o", "claude-sonnet"]

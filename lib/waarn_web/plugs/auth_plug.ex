@@ -11,6 +11,7 @@ defmodule WaarnWeb.Plugs.AuthPlug do
 
     case mode do
       :admin -> handle_admin(conn, token)
+      :user_admin -> handle_user_admin(conn, token)
       :report -> handle_report(conn, token)
       :proxy -> handle_proxy(conn, token)
     end
@@ -22,10 +23,50 @@ defmodule WaarnWeb.Plugs.AuthPlug do
         assign(conn, :waarn_principal, principal)
 
       {:error, :forbidden} ->
-        halt_json(conn, 403, "forbidden", "admin master key required")
+        halt_json(conn, 403, "forbidden", "global administrator required")
+
+      {:error, reason} when reason in [:state_sync_unavailable, :key_sync_unavailable] ->
+        halt_json(conn, 503, "service_unavailable", "cluster state is unavailable")
 
       {:error, _} ->
-        halt_json(conn, 401, "authentication_error", "invalid or missing master key")
+        halt_json(conn, 401, "authentication_error", "invalid or missing api key")
+    end
+  end
+
+  defp handle_user_admin(conn, token) do
+    result =
+      if Auth.auth_required?(), do: Auth.authenticate(token), else: Auth.authenticate_admin(token)
+
+    case result do
+      {:ok, %{type: :master} = principal} ->
+        conn
+        |> assign(:waarn_principal, principal)
+        |> assign(:waarn_user_scope, :all)
+
+      {:ok, principal} ->
+        cond do
+          not Waarn.StateSync.ready?() ->
+            halt_json(conn, 503, "service_unavailable", "cluster state is unavailable")
+
+          Auth.global_admin?(principal) ->
+            conn
+            |> assign(:waarn_principal, principal)
+            |> assign(:waarn_user_scope, :all)
+
+          id = Auth.organization_admin_id(principal) ->
+            conn
+            |> assign(:waarn_principal, principal)
+            |> assign(:waarn_user_scope, {:organization, id})
+
+          true ->
+            halt_json(conn, 403, "forbidden", "organization administrator required")
+        end
+
+      {:error, :key_sync_unavailable} ->
+        halt_json(conn, 503, "service_unavailable", "virtual key state is unavailable")
+
+      {:error, _} ->
+        halt_json(conn, 401, "authentication_error", "invalid or missing api key")
     end
   end
 

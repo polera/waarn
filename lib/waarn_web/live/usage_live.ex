@@ -7,7 +7,7 @@ defmodule WaarnWeb.UsageLive do
   @impl true
   def mount(_params, _session, socket) do
     if connected?(socket) do
-      Phoenix.PubSub.subscribe(Waarn.PubSub, "waarn:spend")
+      Phoenix.PubSub.subscribe(Waarn.PubSub, SpendLogger.topic(socket.assigns.access_org_id))
     end
 
     {:ok,
@@ -71,15 +71,17 @@ defmodule WaarnWeb.UsageLive do
         <span class="muted">Filtered breakdown and audit trail</span>
       </div>
 
-      <SpendFilters.filter_bar filters={@filters} users={@users} />
+      <SpendFilters.filter_bar filters={@filters} users={@users} global={is_nil(@access_org_id)} />
 
       <section class="card">
         <h2>Spend by Model</h2>
+        <WaarnWeb.ReportComponents.csv_download :if={@by_model != []} table_id="usage-by-model" label="model breakdown" />
+        <WaarnWeb.ReportComponents.bar_chart title="Spend by model (USD)" rows={@by_model} label_key={:model} metric={:spend} />
         <%= if @by_model == [] do %>
           <p class="muted">No usage recorded for the selected filters.</p>
         <% else %>
           <div class="table-wrap">
-            <table>
+            <table id="usage-by-model">
               <thead>
                 <tr>
                   <th>Model</th>
@@ -94,7 +96,7 @@ defmodule WaarnWeb.UsageLive do
                     <td class="mono"><%= row.model %></td>
                     <td class="mono"><%= row.requests %></td>
                     <td class="mono"><%= row.tokens %></td>
-                    <td class="mono">$<%= :erlang.float_to_binary(row.spend * 1.0, decimals: 6) %></td>
+                    <td class="mono" data-csv-value={row.spend}>$<%= :erlang.float_to_binary(row.spend * 1.0, decimals: 6) %></td>
                   </tr>
                 <% end %>
               </tbody>
@@ -105,7 +107,7 @@ defmodule WaarnWeb.UsageLive do
 
       <section class="card">
         <h2>Audit Logs</h2>
-        <%= if @logs == [] do %>
+        <%= if @entries == [] do %>
           <p class="muted">No requests match the selected filters.</p>
         <% else %>
           <div class="table-wrap">
@@ -124,10 +126,10 @@ defmodule WaarnWeb.UsageLive do
                 </tr>
               </thead>
               <tbody>
-                <%= for log <- @logs do %>
+                <%= for log <- @entries do %>
                   <tr>
                     <td class="mono"><%= SpendFilters.format_timestamp(log.inserted_at) %></td>
-                    <td class="mono"><%= SpendFilters.format_log_user(log, @user_map, @key_map) %></td>
+                    <td class="mono"><SpendFilters.log_user_link log={log} user_map={@user_map} key_map={@key_map} org_id={@access_org_id} /></td>
                     <td class="mono"><%= log.model_name %></td>
                     <td><%= log.provider %></td>
                     <td><%= SpendFilters.format_agent_harness(log) %></td>
@@ -153,24 +155,7 @@ defmodule WaarnWeb.UsageLive do
   end
 
   defp reload(socket) do
-    users = SpendFilters.users()
-
-    result =
-      socket.assigns.filters
-      |> SpendFilters.to_logger_opts(include_by_model: true)
-      |> SpendLogger.query()
-
-    assign(socket,
-      users: users,
-      user_map: SpendFilters.user_map(users),
-      key_map: SpendFilters.key_map(),
-      logs: result.entries,
-      by_model: result.by_model,
-      summary: result.summary,
-      page: result.page,
-      total_pages: result.total_pages,
-      total_count: result.total_count,
-      per_page: result.per_page
-    )
+    %{filters: filters, access_org_id: org_id} = socket.assigns
+    assign(socket, SpendFilters.load(filters, org_id, include_by_model: true))
   end
 end

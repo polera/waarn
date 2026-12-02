@@ -175,6 +175,11 @@ defmodule WaarnWeb.KeysLive do
                   </option>
                 <% end %>
               </select>
+              <WaarnWeb.ReportComponents.user_link
+                :if={@editing_key && Map.has_key?(@user_emails, @editing_key.user_id)}
+                user_id={@editing_key.user_id}
+                email={@user_emails[@editing_key.user_id]}
+              />
             </div>
             <div>
               <label>Expires At (ISO-8601 UTC)</label>
@@ -217,7 +222,9 @@ defmodule WaarnWeb.KeysLive do
                 <%= for key <- @keys do %>
                   <tr>
                     <td class="mono"><%= key.key_prefix %>...</td>
-                    <td><%= format_scope(key, @org_names, @team_names, @user_emails) %></td>
+                    <td>
+                      <.key_scope key={key} org_names={@org_names} team_names={@team_names} user_emails={@user_emails} />
+                    </td>
                     <td class="mono"><%= format_models(key.allowed_models) %></td>
                     <td class="mono">$<%= format_usd(Budget.current_spend({:key, key.id})) %> / <%= format_cap(key.max_budget_usd) %></td>
                     <td class="mono"><%= key.rpm_limit || "∞" %> / <%= key.tpm_limit || "∞" %></td>
@@ -278,19 +285,24 @@ defmodule WaarnWeb.KeysLive do
   defp blank_to_nil(""), do: nil
   defp blank_to_nil(val), do: val
 
-  defp format_scope(key, org_names, team_names, user_emails) do
-    parts =
+  defp key_scope(assigns) do
+    scope =
       [
-        key.organization_id && Map.get(org_names, key.organization_id),
-        key.team_id && Map.get(team_names, key.team_id),
-        key.user_id && Map.get(user_emails, key.user_id)
+        Map.get(assigns.org_names, assigns.key.organization_id),
+        Map.get(assigns.team_names, assigns.key.team_id)
       ]
       |> Enum.reject(&is_nil/1)
+      |> Enum.join(" / ")
 
-    case parts do
-      [] -> "—"
-      list -> Enum.join(list, " / ")
-    end
+    assigns =
+      assign(assigns, scope: scope, email: Map.get(assigns.user_emails, assigns.key.user_id))
+
+    ~H"""
+    <span :if={@scope != ""}>{@scope}</span>
+    <span :if={@scope != "" and @email}> / </span>
+    <WaarnWeb.ReportComponents.user_link :if={@email} user_id={@key.user_id} email={@email} />
+    <span :if={@scope == "" and !@email}>—</span>
+    """
   end
 
   defp format_models([]), do: "*"

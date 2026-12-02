@@ -1,481 +1,388 @@
 defmodule WaarnWeb.AccessLive do
   use Phoenix.LiveView
+  use Phoenix.VerifiedRoutes, endpoint: WaarnWeb.OpsEndpoint, router: WaarnWeb.OpsRouter
 
   alias Waarn.Auth
+  alias WaarnWeb.SpendFilters
+
+  @per_page_options [25, 50, 100]
+
+  embed_templates "access_live/*"
 
   @impl true
   def mount(_params, _session, socket) do
-    {:ok,
-     socket
-     |> assign(
-       active_tab: :access,
-       editing_org: nil,
-       editing_team: nil,
-       editing_user: nil,
-       notice: nil
-     )
-     |> reload()}
+    {:ok, assign(socket, active_tab: :access)}
   end
 
   @impl true
-  def handle_event("create_org", params, socket) do
-    case Auth.create_organization(params) do
-      {:ok, org} ->
-        {:noreply, socket |> assign(notice: "Organization #{org.name} created") |> reload()}
-
-      {:error, reason} ->
-        {:noreply, assign(socket, notice: format_error(reason))}
-    end
-  end
-
-  @impl true
-  def handle_event("edit_org", %{"id" => id}, socket) do
-    {:noreply, assign(socket, editing_org: Auth.get_organization(id), notice: nil)}
-  end
-
-  @impl true
-  def handle_event("cancel_edit_org", _params, socket) do
-    {:noreply, assign(socket, editing_org: nil)}
-  end
-
-  @impl true
-  def handle_event("update_org", %{"record_id" => id} = params, socket) do
-    case Auth.update_organization(id, params) do
-      {:ok, org} ->
+  def handle_params(params, _uri, socket) do
+    case access_scope(socket.assigns.access_org_id, socket.assigns.live_action, params) do
+      {:ok, scope} ->
         {:noreply,
          socket
-         |> assign(editing_org: nil, notice: "Organization #{org.name} updated")
+         |> assign(scope: scope, editing: nil, notice: nil, search: "", page: 1, per_page: 25)
          |> reload()}
 
-      {:error, :not_found} ->
-        {:noreply,
-         socket |> assign(editing_org: nil, notice: "Organization not found") |> reload()}
-
-      {:error, reason} ->
-        {:noreply, assign(socket, notice: format_error(reason))}
+      {:error, path, message} ->
+        socket = if message, do: put_flash(socket, :error, message), else: socket
+        {:noreply, push_navigate(socket, to: path)}
     end
   end
 
   @impl true
-  def handle_event("delete_org", %{"id" => id}, socket) do
-    _ = Auth.delete_organization(id)
-
-    editing_org =
-      if socket.assigns.editing_org && socket.assigns.editing_org.id == id,
-        do: nil,
-        else: socket.assigns.editing_org
-
-    {:noreply,
-     socket
-     |> assign(editing_org: editing_org, notice: "Organization deleted")
-     |> reload()}
+  def handle_event("search", %{"search" => search}, socket) when is_binary(search) do
+    {:noreply, socket |> assign(search: search, page: 1) |> reload()}
   end
 
-  @impl true
-  def handle_event("create_team", params, socket) do
-    case Auth.create_team(params) do
-      {:ok, team} ->
-        {:noreply, socket |> assign(notice: "Team #{team.name} created") |> reload()}
+  def handle_event("page", %{"page" => page}, socket) when is_binary(page) do
+    page =
+      case Integer.parse(page) do
+        {number, ""} when number > 0 -> number
+        _ -> 1
+      end
 
-      {:error, reason} ->
-        {:noreply, assign(socket, notice: format_error(reason))}
+    {:noreply, socket |> assign(page: page) |> reload()}
+  end
+
+  def handle_event("per_page", %{"per_page" => per_page}, socket) when is_binary(per_page) do
+    per_page =
+      case Integer.parse(per_page) do
+        {number, ""} when number in @per_page_options -> number
+        _ -> 25
+      end
+
+    {:noreply, socket |> assign(per_page: per_page, page: 1) |> reload()}
+  end
+
+  def handle_event("create", params, socket) do
+    scope = socket.assigns.scope
+
+    with :ok <- authorize_change(socket),
+         :ok <- validate_scope(scope),
+         {:ok, record} <- create_record(scope, params) do
+      record_saved(socket, record, "created")
+    else
+      {:error, reason} -> show_error(socket, reason)
+    end
+  end
+
+  def handle_event("edit", %{"id" => id}, socket) do
+    with :ok <- authorize_change(socket),
+         {:ok, record} <- fetch_editable_record(socket, id) do
+      {:noreply, assign(socket, editing: record, notice: nil)}
+    else
+      {:error, reason} -> show_error(socket, reason)
+    end
+  end
+
+  def handle_event("cancel_edit", _params, socket) do
+    {:noreply, assign(socket, editing: nil, notice: nil)}
+  end
+
+  def handle_event("update", params, socket) do
+    scope = socket.assigns.scope
+
+    with :ok <- authorize_change(socket),
+         %{"record_id" => id} <- params,
+         %{id: ^id} <- socket.assigns.editing,
+         {:ok, _record} <- fetch_editable_record(socket, id),
+         {:ok, record} <- update_record(scope, id, params) do
+      record_saved(socket, record, "updated")
+    else
+      {:error, reason} -> show_error(socket, reason)
+      _ -> show_error(socket, :not_found)
+    end
+  end
+
+  def handle_event("delete", %{"id" => id}, socket) do
+    scope = socket.assigns.scope
+
+    with :ok <- authorize_change(socket),
+         {:ok, record} <- fetch_editable_record(socket, id),
+         :ok <- delete_record(scope, id) do
+      editing = socket.assigns.editing
+      editing = if match?(%{id: ^id}, editing), do: nil, else: editing
+      notice = "#{record_label(scope, record)} deleted"
+      {:noreply, socket |> assign(editing: editing, notice: notice) |> reload()}
+    else
+      {:error, reason} -> show_error(socket, reason)
     end
   end
 
   @impl true
-  def handle_event("edit_team", %{"id" => id}, socket) do
-    {:noreply, assign(socket, editing_team: Auth.get_team(id), notice: nil)}
+  def render(%{live_action: :index} = assigns), do: organizations(assigns)
+  def render(%{live_action: :organization} = assigns), do: teams(assigns)
+  def render(assigns), do: users(assigns)
+
+  defp access_scope(nil, action, params), do: load_scope(action, params)
+
+  defp access_scope(org_id, action, %{"organization_id" => org_id} = params)
+       when action in [:organization, :team],
+       do: load_scope(action, params)
+
+  defp access_scope(org_id, action, _params) do
+    message = if action == :index, do: nil, else: "You can only access your own organization"
+    {:error, ~p"/access/organizations/#{org_id}", message}
   end
 
-  @impl true
-  def handle_event("cancel_edit_team", _params, socket) do
-    {:noreply, assign(socket, editing_team: nil)}
-  end
+  defp authorize_change(%{assigns: %{access_org_id: nil}}), do: :ok
 
-  @impl true
-  def handle_event("update_team", %{"record_id" => id} = params, socket) do
-    case Auth.update_team(id, params) do
-      {:ok, team} ->
-        {:noreply,
-         socket
-         |> assign(editing_team: nil, notice: "Team #{team.name} updated")
-         |> reload()}
+  defp authorize_change(%{
+         assigns: %{access_org_id: org_id, scope: {:users, %{id: org_id}, _team}}
+       }),
+       do: :ok
 
-      {:error, :not_found} ->
-        {:noreply, socket |> assign(editing_team: nil, notice: "Team not found") |> reload()}
+  defp authorize_change(_socket), do: {:error, :forbidden}
 
-      {:error, reason} ->
-        {:noreply, assign(socket, notice: format_error(reason))}
+  defp load_scope(:top_level_users, _params), do: {:ok, :top_level_users}
+
+  defp load_scope(:index, _params), do: {:ok, :organizations}
+
+  defp load_scope(action, %{"organization_id" => org_id} = params) do
+    case Auth.get_organization(org_id) do
+      nil -> {:error, ~p"/access", "Organization not found"}
+      org when action == :organization -> {:ok, {:teams, org}}
+      org -> load_team(org, params["team_id"])
     end
   end
 
-  @impl true
-  def handle_event("delete_team", %{"id" => id}, socket) do
-    _ = Auth.delete_team(id)
+  defp load_team(org, team_id) do
+    case Auth.get_team(team_id) do
+      %{organization_id: org_id} = team when org_id == org.id ->
+        {:ok, {:users, org, team}}
 
-    editing_team =
-      if socket.assigns.editing_team && socket.assigns.editing_team.id == id,
-        do: nil,
-        else: socket.assigns.editing_team
-
-    {:noreply,
-     socket
-     |> assign(editing_team: editing_team, notice: "Team deleted")
-     |> reload()}
-  end
-
-  @impl true
-  def handle_event("create_user", params, socket) do
-    case Auth.create_user(params) do
-      {:ok, user} ->
-        {:noreply, socket |> assign(notice: "User #{user.email} created") |> reload()}
-
-      {:error, reason} ->
-        {:noreply, assign(socket, notice: format_error(reason))}
+      _ ->
+        {:error, ~p"/access/organizations/#{org.id}", "Team not found in this organization"}
     end
   end
 
-  @impl true
-  def handle_event("edit_user", %{"id" => id}, socket) do
-    {:noreply, assign(socket, editing_user: Auth.get_user(id), notice: nil)}
+  defp validate_scope(scope) when scope in [:organizations, :top_level_users], do: :ok
+
+  defp validate_scope({:teams, org}) do
+    if Auth.get_organization(org.id), do: :ok, else: {:error, :not_found}
   end
 
-  @impl true
-  def handle_event("cancel_edit_user", _params, socket) do
-    {:noreply, assign(socket, editing_user: nil)}
-  end
-
-  @impl true
-  def handle_event("update_user", %{"record_id" => id} = params, socket) do
-    case Auth.update_user(id, params) do
-      {:ok, user} ->
-        {:noreply,
-         socket
-         |> assign(editing_user: nil, notice: "User #{user.email} updated")
-         |> reload()}
-
-      {:error, :not_found} ->
-        {:noreply, socket |> assign(editing_user: nil, notice: "User not found") |> reload()}
-
-      {:error, reason} ->
-        {:noreply, assign(socket, notice: format_error(reason))}
+  defp validate_scope({:users, org, team}) do
+    with :ok <- validate_scope({:teams, org}),
+         %{organization_id: org_id} when org_id == org.id <- Auth.get_team(team.id) do
+      :ok
+    else
+      _ -> {:error, :not_found}
     end
   end
 
-  @impl true
-  def handle_event("delete_user", %{"id" => id}, socket) do
-    _ = Auth.delete_user(id)
+  defp fetch_editable_record(socket, id) do
+    scope = socket.assigns.scope
 
-    editing_user =
-      if socket.assigns.editing_user && socket.assigns.editing_user.id == id,
-        do: nil,
-        else: socket.assigns.editing_user
-
-    {:noreply,
-     socket
-     |> assign(editing_user: editing_user, notice: "User deleted")
-     |> reload()}
+    with :ok <- validate_scope(scope),
+         %{} = record <- scoped_record(scope, id) do
+      if editable?(socket.assigns.admin_authenticated, record),
+        do: {:ok, record},
+        else: {:error, :forbidden}
+    else
+      _ -> {:error, :not_found}
+    end
   end
 
-  @impl true
-  def render(assigns) do
+  defp editable?(false, %{role: "global_admin"}), do: false
+  defp editable?(_admin_authenticated, _record), do: true
+
+  defp scoped_record(:organizations, id), do: Auth.get_organization(id)
+
+  defp scoped_record({:teams, org}, id) do
+    case Auth.get_team(id) do
+      %{organization_id: org_id} = team when org_id == org.id -> team
+      _ -> nil
+    end
+  end
+
+  defp scoped_record(:top_level_users, id) do
+    case Auth.get_user(id) do
+      %{} = user -> if is_nil(Auth.user_organization_id(user)), do: user
+      _ -> nil
+    end
+  end
+
+  defp scoped_record({:users, _org, team}, id) do
+    case Auth.get_user(id) do
+      %{team_id: team_id} = user when team_id == team.id -> user
+      _ -> nil
+    end
+  end
+
+  defp create_record(:organizations, params), do: Auth.create_organization(params)
+
+  defp create_record({:teams, org}, params),
+    do: Auth.create_team(Map.put(params, "organization_id", org.id))
+
+  defp create_record(:top_level_users, params),
+    do: Auth.create_user(Map.delete(params, "team_id"))
+
+  defp create_record({:users, _org, team}, params),
+    do: Auth.create_user(Map.put(params, "team_id", team.id))
+
+  defp update_record(:organizations, id, params), do: Auth.update_organization(id, params)
+
+  defp update_record({:teams, _org}, id, params),
+    do: Auth.update_team(id, Map.delete(params, "organization_id"))
+
+  defp update_record(:top_level_users, id, params),
+    do: Auth.update_user(id, Map.delete(params, "team_id"))
+
+  defp update_record({:users, _org, _team}, id, params),
+    do: Auth.update_user(id, Map.delete(params, "team_id"))
+
+  defp delete_record(:organizations, id), do: Auth.delete_organization(id)
+  defp delete_record({:teams, _org}, id), do: Auth.delete_team(id)
+  defp delete_record(:top_level_users, id), do: Auth.delete_user(id)
+  defp delete_record({:users, _org, _team}, id), do: Auth.delete_user(id)
+
+  defp record_saved(socket, record, action) do
+    notice = "#{record_label(socket.assigns.scope, record)} #{action}"
+    {:noreply, socket |> assign(editing: nil, notice: notice) |> reload()}
+  end
+
+  defp record_label(:organizations, org), do: "Organization #{org.name}"
+  defp record_label({:teams, _org}, team), do: "Team #{team.name}"
+  defp record_label(_scope, user), do: "User #{user.email}"
+
+  defp reload(%{assigns: %{scope: :top_level_users}} = socket) do
+    users = Enum.filter(Auth.list_users(), &is_nil(Auth.user_organization_id(&1)))
+    paginate(socket, :users, users, [:email, :role, :id])
+  end
+
+  defp reload(%{assigns: %{scope: :organizations}} = socket),
+    do: assign(socket, orgs: Auth.list_organizations())
+
+  defp reload(%{assigns: %{scope: {:teams, org}}} = socket) do
+    teams = Enum.filter(Auth.list_teams(), &(&1.organization_id == org.id))
+    socket |> assign(org: org) |> paginate(:teams, teams, [:name, :id])
+  end
+
+  defp reload(%{assigns: %{scope: {:users, org, team}}} = socket) do
+    users = Enum.filter(Auth.list_users(), &(&1.team_id == team.id))
+    socket |> assign(org: org, team: team) |> paginate(:users, users, [:email, :role, :id])
+  end
+
+  defp paginate(socket, key, records, fields) do
+    search = socket.assigns.search |> String.trim() |> String.downcase()
+
+    filtered =
+      records
+      |> Enum.filter(fn record ->
+        Enum.any?(fields, fn field ->
+          record
+          |> Map.get(field, "")
+          |> to_string()
+          |> String.downcase()
+          |> String.contains?(search)
+        end)
+      end)
+      |> Enum.sort_by(fn record ->
+        {record |> Map.get(hd(fields), "") |> to_string() |> String.downcase(), record.id}
+      end)
+
+    count = length(filtered)
+    per_page = socket.assigns.per_page
+    total_pages = max(div(count + per_page - 1, per_page), 1)
+    page = min(socket.assigns.page, total_pages)
+
+    socket
+    |> assign(key, Enum.slice(filtered, (page - 1) * per_page, per_page))
+    |> assign(
+      record_count: length(records),
+      total_count: count,
+      total_pages: total_pages,
+      page: page
+    )
+  end
+
+  defp show_error(socket, :not_found),
+    do: {:noreply, assign(socket, notice: "Record not found on this page")}
+
+  defp show_error(socket, :forbidden),
+    do:
+      {:noreply,
+       assign(socket, notice: "Organization admins can only manage users in their organization")}
+
+  defp show_error(socket, reason), do: {:noreply, assign(socket, notice: format_error(reason))}
+
+  attr :search, :string, required: true
+  attr :label, :string, required: true
+
+  defp search_form(assigns) do
     ~H"""
-    <div class="page">
-      <div class="page-header">
-        <h1>Access Control</h1>
-        <span class="muted">Organizations, Teams, and Users</span>
+    <form id="access-search-form" phx-change="search" phx-submit="search" class="filter-bar">
+      <div class="filter-field">
+        <label for="access-search">Search {@label}</label>
+        <input id="access-search" name="search" type="search" value={@search} phx-debounce="250" />
       </div>
+    </form>
+    """
+  end
 
-      <%= if @notice do %>
-        <div class="notice"><%= @notice %></div>
-      <% end %>
+  attr :notice, :string, default: nil
+  attr :flash, :map, required: true
 
-      <div class="card-grid">
-        <section class="card">
-          <h2><%= if @editing_org, do: "Edit Organization", else: "New Organization" %></h2>
-          <form
-            id={if @editing_org, do: "org-form-#{@editing_org.id}", else: "org-form-new"}
-            phx-submit={if @editing_org, do: "update_org", else: "create_org"}
-          >
-            <%= if @editing_org do %>
-              <input type="hidden" name="record_id" value={@editing_org.id} />
-            <% end %>
-            <label>Name</label>
-            <input name="name" required value={@editing_org && @editing_org.name} placeholder="Acme Corp" />
-            <label>Max Budget (USD)</label>
-            <input
-              name="max_budget_usd"
-              type="number"
-              step="0.01"
-              value={@editing_org && @editing_org.max_budget_usd}
-              placeholder="500.00"
-            />
-            <div class="form-actions">
-              <button type="submit" class="btn btn-primary">
-                <%= if @editing_org, do: "Save Org", else: "Create Org" %>
-              </button>
-              <%= if @editing_org do %>
-                <button type="button" phx-click="cancel_edit_org" class="btn">Cancel</button>
-              <% end %>
-            </div>
-          </form>
-        </section>
-
-        <section class="card">
-          <h2><%= if @editing_team, do: "Edit Team", else: "New Team" %></h2>
-          <form
-            id={if @editing_team, do: "team-form-#{@editing_team.id}", else: "team-form-new"}
-            phx-submit={if @editing_team, do: "update_team", else: "create_team"}
-          >
-            <%= if @editing_team do %>
-              <input type="hidden" name="record_id" value={@editing_team.id} />
-            <% end %>
-            <label>Name</label>
-            <input name="name" required value={@editing_team && @editing_team.name} placeholder="Platform" />
-            <label>Organization</label>
-            <select name="organization_id">
-              <option value="" selected={is_nil(@editing_team && @editing_team.organization_id)}>None</option>
-              <%= for org <- @orgs do %>
-                <option value={org.id} selected={@editing_team && @editing_team.organization_id == org.id}>
-                  <%= org.name %>
-                </option>
-              <% end %>
-            </select>
-            <label>Max Budget (USD)</label>
-            <input
-              name="max_budget_usd"
-              type="number"
-              step="0.01"
-              value={@editing_team && @editing_team.max_budget_usd}
-              placeholder="100.00"
-            />
-            <label>RPM Limit</label>
-            <input
-              name="rpm_limit"
-              type="number"
-              value={@editing_team && @editing_team.rpm_limit}
-              placeholder="120"
-            />
-            <label>TPM Limit</label>
-            <input
-              name="tpm_limit"
-              type="number"
-              value={@editing_team && @editing_team.tpm_limit}
-              placeholder="200000"
-            />
-            <div class="form-actions">
-              <button type="submit" class="btn btn-primary">
-                <%= if @editing_team, do: "Save Team", else: "Create Team" %>
-              </button>
-              <%= if @editing_team do %>
-                <button type="button" phx-click="cancel_edit_team" class="btn">Cancel</button>
-              <% end %>
-            </div>
-          </form>
-        </section>
-
-        <section class="card">
-          <h2><%= if @editing_user, do: "Edit User", else: "New User" %></h2>
-          <form
-            id={if @editing_user, do: "user-form-#{@editing_user.id}", else: "user-form-new"}
-            phx-submit={if @editing_user, do: "update_user", else: "create_user"}
-          >
-            <%= if @editing_user do %>
-              <input type="hidden" name="record_id" value={@editing_user.id} />
-            <% end %>
-            <label>Email</label>
-            <input
-              name="email"
-              type="email"
-              required
-              value={@editing_user && @editing_user.email}
-              placeholder="dev@example.com"
-            />
-            <label>Team</label>
-            <select name="team_id">
-              <option value="" selected={is_nil(@editing_user && @editing_user.team_id)}>None</option>
-              <%= for team <- @teams do %>
-                <option value={team.id} selected={@editing_user && @editing_user.team_id == team.id}>
-                  <%= team.name %>
-                </option>
-              <% end %>
-            </select>
-            <label for="user-role">Role</label>
-            <select id="user-role" name="role" aria-describedby="user-role-help">
-              <%= for {role, label} <- user_roles() do %>
-                <option value={role} selected={role == ((@editing_user && @editing_user.role) || "member")}>
-                  <%= label %>
-                </option>
-              <% end %>
-            </select>
-            <small id="user-role-help" class="muted">
-              Org admins need a team assigned to an organization to view its spend. Global admins can view spend across all organizations.
-            </small>
-            <label>Max Budget (USD)</label>
-            <input
-              name="max_budget_usd"
-              type="number"
-              step="0.01"
-              value={@editing_user && @editing_user.max_budget_usd}
-              placeholder="50.00"
-            />
-            <div class="form-actions">
-              <button type="submit" class="btn btn-primary">
-                <%= if @editing_user, do: "Save User", else: "Create User" %>
-              </button>
-              <%= if @editing_user do %>
-                <button type="button" phx-click="cancel_edit_user" class="btn">Cancel</button>
-              <% end %>
-            </div>
-          </form>
-        </section>
-      </div>
-
-      <section class="card">
-        <h2>Organizations (<%= length(@orgs) %>)</h2>
-        <%= if @orgs == [] do %>
-          <p class="muted">No organizations created yet.</p>
-        <% else %>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Max Budget</th>
-                  <th>ID</th>
-                  <th class="col-actions">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                <%= for org <- @orgs do %>
-                  <tr>
-                    <td><%= org.name %></td>
-                    <td class="mono"><%= format_budget(org.max_budget_usd) %></td>
-                    <td class="mono id-cell"><%= org.id %></td>
-                    <td class="col-actions">
-                      <div class="actions">
-                        <button phx-click="edit_org" phx-value-id={org.id} class="btn btn-sm">Edit</button>
-                        <button phx-click="delete_org" phx-value-id={org.id} class="btn btn-sm btn-danger">Delete</button>
-                      </div>
-                    </td>
-                  </tr>
-                <% end %>
-              </tbody>
-            </table>
-          </div>
-        <% end %>
-      </section>
-
-      <section class="card">
-        <h2>Teams (<%= length(@teams) %>)</h2>
-        <%= if @teams == [] do %>
-          <p class="muted">No teams created yet.</p>
-        <% else %>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Organization</th>
-                  <th>Max Budget</th>
-                  <th>RPM / TPM</th>
-                  <th>ID</th>
-                  <th class="col-actions">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                <%= for team <- @teams do %>
-                  <tr>
-                    <td><%= team.name %></td>
-                    <td><%= Map.get(@org_names, team.organization_id, "—") %></td>
-                    <td class="mono"><%= format_budget(team.max_budget_usd) %></td>
-                    <td class="mono"><%= team.rpm_limit || "∞" %> / <%= team.tpm_limit || "∞" %></td>
-                    <td class="mono id-cell"><%= team.id %></td>
-                    <td class="col-actions">
-                      <div class="actions">
-                        <button phx-click="edit_team" phx-value-id={team.id} class="btn btn-sm">Edit</button>
-                        <button phx-click="delete_team" phx-value-id={team.id} class="btn btn-sm btn-danger">Delete</button>
-                      </div>
-                    </td>
-                  </tr>
-                <% end %>
-              </tbody>
-            </table>
-          </div>
-        <% end %>
-      </section>
-
-      <section class="card">
-        <h2>Users (<%= length(@users) %>)</h2>
-        <%= if @users == [] do %>
-          <p class="muted">No users created yet.</p>
-        <% else %>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Email</th>
-                  <th>Team</th>
-                  <th>Role</th>
-                  <th>Max Budget</th>
-                  <th>ID</th>
-                  <th class="col-actions">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                <%= for user <- @users do %>
-                  <tr>
-                    <td><%= user.email %></td>
-                    <td><%= Map.get(@team_names, user.team_id, "—") %></td>
-                    <td><%= user.role %></td>
-                    <td class="mono"><%= format_budget(user.max_budget_usd) %></td>
-                    <td class="mono id-cell"><%= user.id %></td>
-                    <td class="col-actions">
-                      <div class="actions">
-                        <button phx-click="edit_user" phx-value-id={user.id} class="btn btn-sm">Edit</button>
-                        <button phx-click="delete_user" phx-value-id={user.id} class="btn btn-sm btn-danger">Delete</button>
-                      </div>
-                    </td>
-                  </tr>
-                <% end %>
-              </tbody>
-            </table>
-          </div>
-        <% end %>
-      </section>
+  defp status(assigns) do
+    ~H"""
+    <div :if={message = @notice || Phoenix.Flash.get(@flash, :error)} class="notice" role="status">
+      {message}
     </div>
     """
   end
 
-  defp reload(socket) do
-    orgs = Auth.list_organizations()
-    teams = Auth.list_teams()
-    users = Auth.list_users()
+  attr :id, :string, required: true
+  attr :editable, :boolean, default: true
+  slot :inner_block
 
-    assign(socket,
-      orgs: orgs,
-      teams: teams,
-      users: users,
-      org_names: Map.new(orgs, &{&1.id, &1.name}),
-      team_names: Map.new(teams, &{&1.id, &1.name})
-    )
+  defp row_actions(assigns) do
+    ~H"""
+    <div class="actions">
+      {render_slot(@inner_block)}
+      <button :if={@editable} phx-click="edit" phx-value-id={@id} class="btn btn-sm">Edit</button>
+      <button :if={@editable} phx-click="delete" phx-value-id={@id} class="btn btn-sm btn-danger">Delete</button>
+    </div>
+    """
   end
 
-  defp user_roles do
-    [
-      {"member", "Member"},
-      {"org_admin", "Organization Admin"},
-      {"global_admin", "Global Admin"}
-    ]
+  attr :editing, :map, default: nil
+  attr :label, :string, required: true
+
+  defp form_actions(assigns) do
+    ~H"""
+    <div class="form-actions">
+      <button type="submit" class="btn btn-primary">
+        {if @editing, do: "Save #{@label}", else: "Create #{@label}"}
+      </button>
+      <button :if={@editing} type="button" phx-click="cancel_edit" class="btn">Cancel</button>
+    </div>
+    """
   end
+
+  defp user_roles(:top_level_users), do: ~w(member global_admin)
+  defp user_roles(_scope), do: ~w(member org_admin)
+
+  defp role_label("member"), do: "Member"
+  defp role_label("global_admin"), do: "Global Admin"
+  defp role_label("org_admin"), do: "Organization Admin"
+  defp role_label(_role), do: "Unknown"
 
   defp format_budget(nil), do: "∞"
   defp format_budget(val), do: "$" <> :erlang.float_to_binary(val * 1.0, decimals: 2)
 
   defp format_error(:duplicate_email), do: "User with this email already exists"
   defp format_error(:invalid_email), do: "Valid email is required"
+
+  defp format_error(:global_admin_requires_no_org),
+    do: "Global admins cannot belong to an organization"
+
   defp format_error(:invalid_role), do: "Select a valid role"
   defp format_error(:invalid_budget), do: "Budget must be non-negative"
   defp format_error(:invalid_limit), do: "Rate limit must be non-negative"
+
+  defp format_error(:invalid_sub_key_ttl),
+    do: "Maximum sub-key lifetime must be a positive whole number of seconds"
+
   defp format_error(_), do: "Unable to save record"
 end

@@ -99,7 +99,7 @@ defmodule Waarn.Budget do
       inserted_at: DateTime.utc_now()
     }
 
-    SpendLogger.log(entry)
+    SpendLogger.log(Map.put(entry, :organization_id, principal && principal[:organization_id]))
 
     :telemetry.execute(
       [:waarn, :budget, :recorded],

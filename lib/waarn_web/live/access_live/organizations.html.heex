@@ -1,0 +1,96 @@
+<div class="page">
+  <div class="page-header">
+    <h1>Access Control</h1>
+    <span class="muted">Choose an organization to manage its teams.</span>
+  </div>
+
+  <.link patch={~p"/access/users"}>Manage top-level users</.link>
+
+  <.status notice={@notice} flash={@flash} />
+
+  <section class="card">
+    <h2>{if @editing, do: "Edit Organization", else: "New Organization"}</h2>
+    <form
+      id={if @editing, do: "org-form-#{@editing.id}", else: "org-form-new"}
+      phx-submit={if @editing, do: "update", else: "create"}
+    >
+      <input :if={@editing} type="hidden" name="record_id" value={@editing.id} />
+      <label for="org-name">Name</label>
+      <input
+        id="org-name"
+        name="name"
+        required
+        value={@editing && @editing.name}
+        placeholder="Acme Corp"
+      />
+      <label for="org-budget">Max Budget (USD)</label>
+      <input
+        id="org-budget"
+        name="max_budget_usd"
+        type="number"
+        step="0.01"
+        min="0"
+        value={@editing && @editing.max_budget_usd}
+        placeholder="500.00"
+      />
+      <label for="org-sub-key-ttl">Max Sub-Key TTL (seconds)</label>
+      <input
+        id="org-sub-key-ttl"
+        name="max_sub_key_ttl_seconds"
+        type="number"
+        min="1"
+        step="1"
+        value={@editing && Map.get(@editing, :max_sub_key_ttl_seconds)}
+        aria-describedby="org-sub-key-ttl-help"
+      />
+      <p id="org-sub-key-ttl-help" class="muted">
+        Leave blank for no organization limit. The most restrictive organization or team limit applies.
+      </p>
+      <.form_actions editing={@editing} label="Organization" />
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>Organizations ({length(@orgs)})</h2>
+    <p :if={@orgs == []} class="muted">No organizations created yet.</p>
+    <div :if={@orgs != []} class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Max Budget</th>
+            <th>Max Sub-Key TTL (seconds)</th>
+            <th>ID</th>
+            <th class="col-actions">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr :for={org <- @orgs}>
+            <td>{org.name}</td>
+            <td class="mono">{format_budget(org.max_budget_usd)}</td>
+            <td class="mono">{Map.get(org, :max_sub_key_ttl_seconds) || "Unset"}</td>
+            <td class="mono id-cell">{org.id}</td>
+            <td class="col-actions">
+              <.row_actions id={org.id}>
+                <.link
+                  patch={~p"/access/organizations/#{org.id}"}
+                  class="btn btn-sm"
+                  aria-label={"Manage teams in #{org.name}"}
+                >
+                  Manage teams
+                </.link>
+                <.link
+                  navigate={~p"/access/organizations/#{org.id}/usage"}
+                  class="btn btn-sm"
+                  aria-label={"View usage for #{org.name}"}
+                >
+                  Organization usage
+                </.link>
+              </.row_actions>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>

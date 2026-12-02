@@ -3,6 +3,7 @@ defmodule Waarn.SpendLogger do
 
   require Logger
 
+  alias Waarn.Auth
   alias Waarn.Queries.SpendLogs
 
   @table :waarn_spend_logs_buffer
@@ -21,11 +22,75 @@ defmodule Waarn.SpendLogger do
   end
 
   def log(entry) when is_map(entry) do
-    entry = Map.merge(%{agent_harness: nil, agent_version: nil}, entry)
+    entry =
+      %{agent_harness: nil, agent_version: nil}
+      |> Map.merge(entry)
+      |> Map.merge(resolve_attribution(entry))
+
     seq = System.unique_integer([:monotonic, :positive])
     :ets.insert(@table, {seq, entry})
-    Phoenix.PubSub.broadcast(Waarn.PubSub, "waarn:spend", {:spend_logged, entry})
     GenServer.cast(__MODULE__, {:enqueue, entry})
+    Phoenix.PubSub.broadcast(Waarn.PubSub, topic(nil), {:spend_logged, entry})
+
+    if entry.organization_id do
+      Phoenix.PubSub.broadcast(Waarn.PubSub, topic(entry.organization_id), {:spend_logged, entry})
+    end
+
+    :ok
+  end
+
+  def topic(nil), do: "waarn:spend"
+  def topic(org_id) when is_binary(org_id), do: "waarn:spend:#{org_id}"
+
+  defp resolve_attribution(entry) do
+    key =
+      case entry do
+        %{organization_id: _trusted_org} -> %{}
+        %{api_key_id: id} when is_binary(id) -> existing_key(id)
+        _ -> %{}
+      end
+
+    team = Auth.get_team(Map.get(entry, :team_id) || key[:team_id])
+    user = Auth.get_user(Map.get(entry, :user_id) || key[:user_id])
+
+    organization_id =
+      [
+        Map.get(entry, :organization_id, key[:organization_id]),
+        team && team.organization_id,
+        user && Auth.user_organization_id(user)
+      ]
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+      |> case do
+        [org_id] -> org_id
+        _ -> nil
+      end
+
+    %{
+      organization_id: organization_id,
+      team_id: recorded_team_id(entry, team, user, organization_id)
+    }
+  end
+
+  defp recorded_team_id(%{team_id: team_id}, _team, _user, _org_id) when is_binary(team_id),
+    do: team_id
+
+  defp recorded_team_id(_entry, %{id: team_id}, _user, _org_id), do: team_id
+
+  defp recorded_team_id(_entry, nil, %{team_id: team_id}, org_id) when is_binary(team_id) do
+    case Auth.get_team(team_id) do
+      %{organization_id: ^org_id} -> team_id
+      _ -> nil
+    end
+  end
+
+  defp recorded_team_id(_entry, _team, _user, _org_id), do: nil
+
+  defp existing_key(id) do
+    case Auth.get_key_info(id) do
+      {:ok, %{id: ^id} = key} -> key
+      _ -> %{}
+    end
   end
 
   def list_recent(limit \\ 50) do
@@ -54,7 +119,7 @@ defmodule Waarn.SpendLogger do
   def query(opts \\ []) do
     filters = normalize_query_opts(opts)
 
-    if filters.user_filter == :none do
+    if filters.scope == :none or filters.user_filter == :none or filters.team_filter == :none do
       empty_query_result(filters.per_page)
     else
       if Process.whereis(Waarn.Repo) != nil do
@@ -74,20 +139,27 @@ defmodule Waarn.SpendLogger do
     end
   end
 
-  def daily_by_user(users, _from, _to) when map_size(users) == 0, do: {:ok, []}
+  def daily_by_user(users, from, to, opts \\ []) do
+    scope = normalize_scope(Keyword.get(opts, :scope, :all))
 
-  def daily_by_user(users, from, to) do
+    if scope == :none or map_size(users) == 0,
+      do: {:ok, []},
+      else: fetch_daily_by_user(users, from, to, scope)
+  end
+
+  defp fetch_daily_by_user(users, from, to, scope) do
     result =
       if Process.whereis(Waarn.Repo) do
         flush_now()
 
         SpendLogs.summarize_daily_by_user(
           user_ids: Enum.map(Map.keys(users), &Ecto.UUID.dump!/1),
+          organization_id: organization_param(scope),
           from_date: from,
           to_date: to
         )
       else
-        {:ok, daily_by_user_ets(users, from, to)}
+        {:ok, daily_by_user_ets(users, from, to, scope)}
       end
 
     with {:ok, rows} <- result do
@@ -105,7 +177,7 @@ defmodule Waarn.SpendLogger do
     end
   end
 
-  defp daily_by_user_ets(users, from, to) do
+  defp daily_by_user_ets(users, from, to, scope) do
     @table
     |> :ets.tab2list()
     |> Enum.reduce(%{}, fn {_seq, entry}, rows ->
@@ -115,7 +187,8 @@ defmodule Waarn.SpendLogger do
         |> DateTime.from_unix!(:microsecond)
         |> DateTime.to_date()
 
-      if Map.has_key?(users, entry[:user_id]) and Date.compare(date, from) != :lt and
+      if matches_scope?(entry, scope) and Map.has_key?(users, entry[:user_id]) and
+           Date.compare(date, from) != :lt and
            Date.compare(date, to) != :gt do
         key = {date, entry.user_id, entry.model_name}
 
@@ -175,7 +248,7 @@ defmodule Waarn.SpendLogger do
       {k, %Decimal{} = d} ->
         {k, Decimal.to_float(d)}
 
-      {k, <<_::128>> = bin} when k in [:id, :api_key_id, :team_id, :user_id] ->
+      {k, <<_::128>> = bin} when k in [:id, :api_key_id, :team_id, :organization_id, :user_id] ->
         {k, Ecto.UUID.load!(bin)}
 
       {k, %NaiveDateTime{} = ndt} ->
@@ -253,15 +326,36 @@ defmodule Waarn.SpendLogger do
       end
 
     %{
+      scope: normalize_scope(Map.get(map, :scope, :all)),
       user_filter: parse_user_filter(Map.get(map, :user_id)),
+      team_filter: parse_team_filter(Map.get(map, :team_id)),
+      group_by: normalize_group_by(Map.get(map, :group_by)),
       model: model,
       from: normalize_datetime(Map.get(map, :from)),
       to: normalize_datetime(Map.get(map, :to)),
       page: page,
       per_page: per_page,
-      include_by_model: Map.get(map, :include_by_model, false) == true
+      include_by_model: Map.get(map, :include_by_model, false) == true,
+      include_by_agent: Map.get(map, :include_by_agent, false) == true
     }
   end
+
+  defp normalize_scope(:all), do: :all
+
+  defp normalize_scope({:organization, id}) do
+    case Ecto.UUID.dump(id) do
+      {:ok, bin} -> {:organization, Ecto.UUID.load!(bin), bin}
+      :error -> :none
+    end
+  end
+
+  defp normalize_scope(_), do: :none
+
+  defp organization_param(:all), do: nil
+  defp organization_param({:organization, _id, bin}), do: bin
+
+  defp matches_scope?(_entry, :all), do: true
+  defp matches_scope?(entry, {:organization, id, _bin}), do: entry[:organization_id] == id
 
   defp parse_user_filter(nil), do: :all
   defp parse_user_filter(""), do: :all
@@ -289,6 +383,23 @@ defmodule Waarn.SpendLogger do
 
   defp parse_user_filter(_), do: :none
 
+  defp parse_team_filter(nil), do: :all
+  defp parse_team_filter(""), do: :all
+
+  defp parse_team_filter(val) when is_binary(val) do
+    case Ecto.UUID.dump(String.trim(val)) do
+      {:ok, bin} -> {:team, Ecto.UUID.load!(bin), bin}
+      :error -> :none
+    end
+  end
+
+  defp parse_team_filter(_), do: :none
+
+  defp normalize_group_by(group_by) when group_by in [:user, :team], do: group_by
+  defp normalize_group_by("user"), do: :user
+  defp normalize_group_by("team"), do: :team
+  defp normalize_group_by(_), do: nil
+
   defp normalize_datetime(%DateTime{} = dt), do: dt
   defp normalize_datetime(_), do: nil
 
@@ -311,7 +422,9 @@ defmodule Waarn.SpendLogger do
       per_page: per_page,
       total_pages: 1,
       summary: %{total_requests: 0, total_tokens: 0, total_spend_usd: 0.0},
-      by_model: []
+      by_model: [],
+      by_agent: [],
+      breakdown: []
     }
   end
 
@@ -324,6 +437,8 @@ defmodule Waarn.SpendLogger do
       end
 
     base_params = %{
+      organization_id: organization_param(filters.scope),
+      team_id: team_param(filters.team_filter),
       unassigned_only: unassigned_only,
       user_id: user_id_bin,
       model_query: filters.model,
@@ -341,7 +456,23 @@ defmodule Waarn.SpendLogger do
            SpendLogs.query_spend_logs(
              Map.merge(base_params, %{limit: filters.per_page, offset: offset})
            ),
-         {:ok, by_model} <- fetch_repo_by_model(filters.include_by_model, base_params) do
+         {:ok, by_model} <-
+           fetch_breakdown(
+             filters.include_by_model,
+             base_params,
+             &SpendLogs.summarize_spend_by_model/1,
+             :model_name,
+             :model
+           ),
+         {:ok, by_agent} <-
+           fetch_breakdown(
+             filters.include_by_agent,
+             base_params,
+             &SpendLogs.summarize_spend_by_agent/1,
+             :agent,
+             :agent
+           ),
+         {:ok, breakdown} <- fetch_group_breakdown(filters.group_by, base_params) do
       {:ok,
        %{
          entries: Enum.map(log_rows, &normalize_db_row/1),
@@ -354,20 +485,55 @@ defmodule Waarn.SpendLogger do
            total_tokens: to_int(Map.get(summary_row, :total_tokens, 0)),
            total_spend_usd: Float.round(to_float(Map.get(summary_row, :total_spend_usd, 0.0)), 8)
          },
-         by_model: by_model
+         by_model: by_model,
+         by_agent: by_agent,
+         breakdown: breakdown
        }}
     end
   end
 
-  defp fetch_repo_by_model(false, _params), do: {:ok, []}
+  defp team_param(:all), do: nil
+  defp team_param({:team, _id, bin}), do: bin
 
-  defp fetch_repo_by_model(true, params) do
-    case SpendLogs.summarize_spend_by_model(params) do
+  defp fetch_group_breakdown(nil, _params), do: {:ok, []}
+
+  defp fetch_group_breakdown(group_by, params) do
+    query =
+      case group_by do
+        :user -> &SpendLogs.summarize_spend_by_user/1
+        :team -> &SpendLogs.summarize_spend_by_team/1
+      end
+
+    with {:ok, rows} <- query.(params) do
+      {:ok,
+       rows
+       |> Enum.map(fn row ->
+         row = normalize_db_row(row)
+
+         %{
+           id: row.id,
+           requests: to_int(row.requests),
+           tokens: to_int(row.tokens),
+           spend: Float.round(to_float(row.spend_usd), 8)
+         }
+       end)
+       |> sort_group_breakdown()}
+    end
+  end
+
+  defp sort_group_breakdown(rows) do
+    Enum.sort_by(rows, &{-&1.spend, -&1.requests, is_nil(&1.id), &1.id})
+  end
+
+  defp fetch_breakdown(false, _params, _query, _column, _key), do: {:ok, []}
+
+  defp fetch_breakdown(true, params, query, column, key) do
+    case query.(params) do
       {:ok, rows} ->
         mapped =
           Enum.map(rows, fn row ->
             %{
-              model: Map.get(row, :model_name),
+              key => Map.get(row, column),
               requests: to_int(Map.get(row, :requests, 0)),
               tokens: to_int(Map.get(row, :tokens, 0)),
               spend: Float.round(to_float(Map.get(row, :spend_usd, 0.0)), 8)
@@ -412,21 +578,14 @@ defmodule Waarn.SpendLogger do
         end
       )
 
-    by_model =
-      if filters.include_by_model do
-        matching
-        |> Enum.group_by(& &1.model_name)
-        |> Enum.map(fn {model, list} ->
-          %{
-            model: model,
-            requests: length(list),
-            tokens: Enum.reduce(list, 0, &(&1.total_tokens + &2)),
-            spend: Float.round(Enum.reduce(list, 0.0, &(&1.spend_usd + &2)), 8)
-          }
-        end)
-        |> Enum.sort_by(fn row -> {-row.spend, -row.requests, row.model} end)
-      else
-        []
+    by_model = breakdown(filters.include_by_model, matching, :model, & &1.model_name)
+    by_agent = breakdown(filters.include_by_agent, matching, :agent, &agent_name/1)
+
+    group_breakdown =
+      case filters.group_by do
+        nil -> []
+        :user -> matching |> breakdown_rows(:id, & &1[:user_id]) |> sort_group_breakdown()
+        :team -> matching |> breakdown_rows(:id, & &1[:team_id]) |> sort_group_breakdown()
       end
 
     %{
@@ -436,16 +595,57 @@ defmodule Waarn.SpendLogger do
       per_page: filters.per_page,
       total_pages: total_pages,
       summary: summary,
-      by_model: by_model
+      by_model: by_model,
+      by_agent: by_agent,
+      breakdown: group_breakdown
     }
   end
 
+  defp breakdown(false, _entries, _key, _group), do: []
+
+  defp breakdown(true, entries, key, group) do
+    entries
+    |> breakdown_rows(key, group)
+    |> Enum.sort_by(fn row -> {-row.spend, -row.requests, row[key]} end)
+  end
+
+  defp breakdown_rows(entries, key, group) do
+    entries
+    |> Enum.group_by(group)
+    |> Enum.map(fn {name, list} ->
+      %{
+        key => name,
+        requests: length(list),
+        tokens: Enum.reduce(list, 0, &(&1.total_tokens + &2)),
+        spend: Float.round(Enum.reduce(list, 0.0, &(&1.spend_usd + &2)), 8)
+      }
+    end)
+  end
+
+  defp agent_name(%{agent_harness: agent} = entry) when is_binary(agent) do
+    case String.trim(agent, " ") do
+      "" ->
+        nil
+
+      name ->
+        version = String.trim(entry[:agent_version] || "", " ")
+        if version == "", do: name, else: "#{name} #{version}"
+    end
+  end
+
+  defp agent_name(_), do: nil
+
   defp matches_filters?(entry, filters, model_down) do
-    matches_user?(entry, filters.user_filter) and
+    matches_scope?(entry, filters.scope) and
+      matches_team?(entry, filters.team_filter) and
+      matches_user?(entry, filters.user_filter) and
       matches_model?(entry, model_down) and
       matches_from?(entry, filters.from) and
       matches_to?(entry, filters.to)
   end
+
+  defp matches_team?(_entry, :all), do: true
+  defp matches_team?(entry, {:team, uuid, _bin}), do: entry[:team_id] == uuid
 
   defp matches_user?(_entry, :all), do: true
   defp matches_user?(entry, :unassigned), do: is_nil(entry[:user_id])
@@ -498,7 +698,7 @@ defmodule Waarn.SpendLogger do
   end
 
   defp dump_uuids(map) do
-    Enum.reduce([:id, :api_key_id, :team_id, :user_id], map, fn field, acc ->
+    Enum.reduce([:id, :api_key_id, :team_id, :organization_id, :user_id], map, fn field, acc ->
       case Map.get(acc, field) do
         val when is_binary(val) ->
           case Ecto.UUID.dump(val) do

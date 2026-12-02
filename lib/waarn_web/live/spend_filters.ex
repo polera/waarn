@@ -1,7 +1,7 @@
 defmodule WaarnWeb.SpendFilters do
   use Phoenix.Component
 
-  alias Waarn.Auth
+  alias Waarn.{Auth, SpendLogger}
 
   @default_range "7d"
   @valid_ranges ~w(all 24h 7d 30d mtd custom)
@@ -120,8 +120,21 @@ defmodule WaarnWeb.SpendFilters do
     ] ++ extra
   end
 
-  def users do
+  def load(filters, org_id, opts \\ []) do
+    scope = if is_nil(org_id), do: :all, else: {:organization, org_id}
+    users = users(org_id)
+    result = filters |> to_logger_opts(Keyword.put(opts, :scope, scope)) |> SpendLogger.query()
+
+    Map.merge(result, %{
+      users: users,
+      user_map: user_map(users),
+      key_map: if(is_nil(org_id), do: key_map(), else: %{})
+    })
+  end
+
+  def users(org_id \\ nil) do
     Auth.list_users()
+    |> Enum.filter(&(is_nil(org_id) or Auth.user_organization_id(&1) == org_id))
     |> Enum.sort_by(&String.downcase(&1.email || ""))
   end
 
@@ -141,6 +154,31 @@ defmodule WaarnWeb.SpendFilters do
     Map.get(user_map, user_id) || String.slice(to_string(user_id), 0, 8)
   end
 
+  attr :log, :map, required: true
+  attr :user_map, :map, required: true
+  attr :key_map, :map, required: true
+  attr :org_id, :string, default: nil
+
+  def log_user_link(assigns) do
+    key =
+      if is_nil(assigns.org_id),
+        do: Map.get(assigns.key_map, assigns.log[:api_key_id], %{}),
+        else: %{}
+
+    user_id = if assigns.log[:user_id] in [nil, ""], do: key[:user_id], else: assigns.log.user_id
+
+    assigns =
+      assign(assigns,
+        user_id: user_id,
+        email: Map.get(assigns.user_map, user_id),
+        fallback: format_log_user(assigns.log, assigns.user_map, assigns.key_map, assigns.org_id)
+      )
+
+    ~H"""
+    <WaarnWeb.ReportComponents.user_link user_id={@user_id} email={@email} fallback={@fallback} />
+    """
+  end
+
   def format_log_user(log, user_map, keys_by_id \\ %{}) when is_map(log) do
     case Map.get(log, :user_id) do
       val when is_binary(val) and val != "" ->
@@ -154,6 +192,11 @@ defmodule WaarnWeb.SpendFilters do
         end
     end
   end
+
+  def format_log_user(log, user_map, key_map, nil), do: format_log_user(log, user_map, key_map)
+
+  def format_log_user(log, user_map, _key_map, _org_id),
+    do: Map.get(user_map, log[:user_id], "—")
 
   def format_agent_harness(%{agent_harness: harness, agent_version: version})
       when is_binary(harness) and is_binary(version),
@@ -182,6 +225,7 @@ defmodule WaarnWeb.SpendFilters do
 
   attr :filters, :map, required: true
   attr :users, :list, required: true
+  attr :global, :boolean, default: true
 
   def filter_bar(assigns) do
     ~H"""
@@ -191,11 +235,19 @@ defmodule WaarnWeb.SpendFilters do
           <label>User</label>
           <select name="user">
             <option value="" selected={@filters.user == ""}>All users</option>
-            <option value="unassigned" selected={@filters.user == "unassigned"}>Unassigned / Master</option>
+            <option value="unassigned" selected={@filters.user == "unassigned"}>
+              <%= if @global, do: "waarn system", else: "Unassigned" %>
+            </option>
             <%= for u <- @users do %>
               <option value={u.id} selected={@filters.user == u.id}><%= u.email %></option>
             <% end %>
           </select>
+          <WaarnWeb.ReportComponents.user_link
+            :for={user <- @users}
+            :if={@filters.user == user.id}
+            user_id={user.id}
+            email={user.email}
+          />
         </div>
 
         <div class="filter-field">

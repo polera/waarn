@@ -21,7 +21,7 @@ defmodule WaarnWeb.OpsEndpoint do
     at: "/assets",
     from: :waarn,
     gzip: false,
-    only: ~w(admin.css admin.js),
+    only: ~w(admin.css admin.js logo.svg),
     headers: %{"cache-control" => "no-cache"}
 
   plug Plug.Static,

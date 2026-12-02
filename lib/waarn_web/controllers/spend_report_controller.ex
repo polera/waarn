@@ -22,7 +22,7 @@ defmodule WaarnWeb.SpendReportController do
          true <- Date.compare(from, to) != :gt,
          {:ok, email} <- parse_email(params["user_email"]),
          users = visible_users(scope, email),
-         {:ok, rows} <- SpendLogger.daily_by_user(users, from, to) do
+         {:ok, rows} <- SpendLogger.daily_by_user(users, from, to, scope: scope) do
       json(conn, %{data: rows})
     else
       {:error, :forbidden} ->
@@ -42,25 +42,15 @@ defmodule WaarnWeb.SpendReportController do
     end
   end
 
-  defp report_scope(%{type: :master}), do: {:ok, :all}
+  def report_scope(%{type: :master}), do: {:ok, :all}
 
-  defp report_scope(%{user_id: user_id}) do
-    case Auth.get_user(user_id) do
-      %{role: "global_admin"} ->
-        {:ok, :all}
-
-      %{role: "org_admin"} = user ->
-        case organization_id(user) do
-          nil -> {:error, :forbidden}
-          id -> {:ok, {:organization, id}}
-        end
-
-      _ ->
-        {:error, :forbidden}
+  def report_scope(principal) do
+    cond do
+      Auth.global_admin?(principal) -> {:ok, :all}
+      org_id = Auth.organization_admin_id(principal) -> {:ok, {:organization, org_id}}
+      true -> {:error, :forbidden}
     end
   end
-
-  defp report_scope(_), do: {:error, :forbidden}
 
   defp visible_users(scope, email) do
     for user <- Auth.list_users(),

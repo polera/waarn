@@ -85,6 +85,33 @@ defmodule WaarnWeb.SpendReportTest do
              build_conn() |> get("/spend/report") |> json_response(401)
   end
 
+  test "logs and summaries only include the requesting admin's organization", ctx do
+    log(ctx.local, "local-model", ~U[2026-11-02 01:00:00Z])
+    log(ctx.remote, "remote-model", ~U[2026-11-02 01:00:00Z])
+    log(nil, "unassigned-model", ~U[2026-11-02 01:00:00Z])
+
+    conn = put_req_header(build_conn(), "authorization", "Bearer " <> ctx.org_key)
+
+    assert %{"data" => [%{"model_name" => "local-model"}]} =
+             conn |> get("/spend/logs") |> json_response(200)
+
+    assert %{"total_requests" => 1, "total_spend_usd" => 0.125} =
+             conn |> get("/spend/summary") |> json_response(200)
+
+    conn = put_req_header(build_conn(), "authorization", "Bearer " <> ctx.global_key)
+    assert %{"total_requests" => 3} = conn |> get("/spend/summary") |> json_response(200)
+  end
+
+  test "daily reporting does not reveal usage recorded before a user joined the organization",
+       ctx do
+    log(ctx.remote, "old-model", ~U[2026-11-02 01:00:00Z])
+    assert {:ok, moved} = Auth.update_user(ctx.remote.id, %{"team_id" => ctx.local.team_id})
+    log(moved, "new-model", ~U[2026-11-02 02:00:00Z])
+
+    assert %{"data" => [%{"model" => "new-model"}]} =
+             ctx.org_key |> report() |> json_response(200)
+  end
+
   test "rejects missing, invalid or reversed dates and blank email", ctx do
     for query <- [
           "",

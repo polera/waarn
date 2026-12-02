@@ -16,6 +16,10 @@ defmodule Waarn.KeySnapshotManifestTest do
     assert {:error, :invalid_chunk} = Manifest.verify_chunk(manifest, 2, "third chunk")
 
     assert {:error, :unsupported_version} =
-             Manifest.verify_chunk(%{manifest | version: 2}, 0, "first chunk")
+             Manifest.verify_chunk(
+               %{manifest | version: Manifest.version() + 1},
+               0,
+               "first chunk"
+             )
   end
 end
