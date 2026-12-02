@@ -53,6 +53,17 @@ jobs:
       - name: Run tests
         run: mix test
 
+  helm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v4.2.2
+
+      - run: make helm-lint helm-test
+
   container:
     runs-on: ubuntu-latest
     steps:

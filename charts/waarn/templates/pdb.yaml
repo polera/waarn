@@ -1,0 +1,27 @@
+{{- if .Values.podDisruptionBudget.enabled -}}
+{{- $hasMin := and (not (kindIs "invalid" .Values.podDisruptionBudget.minAvailable)) (ne (toString .Values.podDisruptionBudget.minAvailable) "") -}}
+{{- $hasMax := and (not (kindIs "invalid" .Values.podDisruptionBudget.maxUnavailable)) (ne (toString .Values.podDisruptionBudget.maxUnavailable) "") -}}
+{{- if and $hasMin $hasMax -}}
+{{- fail "Set only one of podDisruptionBudget.minAvailable or podDisruptionBudget.maxUnavailable" -}}
+{{- end -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "waarn.fullname" . }}
+  labels:
+    {{- include "waarn.labels" . | nindent 4 }}
+spec:
+  {{- if $hasMin }}
+  minAvailable: {{ ternary (quote .Values.podDisruptionBudget.minAvailable) .Values.podDisruptionBudget.minAvailable (kindIs "string" .Values.podDisruptionBudget.minAvailable) }}
+  {{- else if $hasMax }}
+  maxUnavailable: {{ ternary (quote .Values.podDisruptionBudget.maxUnavailable) .Values.podDisruptionBudget.maxUnavailable (kindIs "string" .Values.podDisruptionBudget.maxUnavailable) }}
+  {{- else }}
+  minAvailable: 1
+  {{- end }}
+  {{- with .Values.podDisruptionBudget.unhealthyPodEvictionPolicy }}
+  unhealthyPodEvictionPolicy: {{ . | quote }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "waarn.selectorLabels" . | nindent 6 }}
+{{- end }}

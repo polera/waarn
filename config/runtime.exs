@@ -7,6 +7,30 @@ if config_env() != :test do
   prod? = config_env() == :prod
   allow_insecure_dev = System.get_env("WAARN_ALLOW_INSECURE_DEV") == "true" or not prod?
 
+  tls_opts =
+    case {System.get_env("TLS_CERT_FILE", ""), System.get_env("TLS_KEY_FILE", "")} do
+      {"", ""} ->
+        nil
+
+      {certfile, keyfile} when certfile != "" and keyfile != "" ->
+        [certfile: certfile, keyfile: keyfile]
+
+      _ ->
+        raise "TLS_CERT_FILE and TLS_KEY_FILE must be set together to enable HTTPS"
+    end
+
+  endpoint_opts = fn port ->
+    scheme = if tls_opts, do: "https", else: "http"
+    url_opts = [scheme: scheme, host: host, port: port]
+    bind_opts = [ip: {0, 0, 0, 0}, port: port]
+
+    if tls_opts do
+      [url: url_opts, http: false, https: bind_opts ++ tls_opts]
+    else
+      [url: url_opts, http: bind_opts]
+    end
+  end
+
   secret_key_base =
     case System.get_env("SECRET_KEY_BASE") do
       val when is_binary(val) and byte_size(val) >= 64 ->
@@ -96,7 +120,8 @@ if config_env() != :test do
     session_signing_salt: session_signing_salt,
     secrets_dir: System.get_env("WAARN_SECRETS_DIR") || "/secrets",
     ops_metrics_token: System.get_env("OPS_METRICS_TOKEN"),
-    valkey_ssl: System.get_env("VALKEY_SSL") == "true"
+    valkey_ssl: System.get_env("VALKEY_SSL") == "true",
+    valkey_password: System.get_env("VALKEY_PASSWORD")
 
   force_ssl_opts =
     if System.get_env("FORCE_SSL") == "true" do
@@ -107,21 +132,15 @@ if config_env() != :test do
 
   config :waarn,
          WaarnWeb.Endpoint,
-         [
-           url: [host: host, port: port],
-           http: [ip: {0, 0, 0, 0}, port: port],
-           secret_key_base: secret_key_base
-         ] ++ force_ssl_opts
+         [secret_key_base: secret_key_base] ++ endpoint_opts.(port) ++ force_ssl_opts
 
   config :waarn,
          WaarnWeb.OpsEndpoint,
          [
-           url: [host: host, port: ops_port],
-           http: [ip: {0, 0, 0, 0}, port: ops_port],
            secret_key_base: secret_key_base,
            live_view: [signing_salt: lv_signing_salt],
            check_origin: allowed_origins
-         ] ++ force_ssl_opts
+         ] ++ endpoint_opts.(ops_port) ++ force_ssl_opts
 
   if config_path = System.get_env("WAARN_CONFIG_PATH") do
     config :waarn, config_path: config_path
@@ -213,7 +232,13 @@ if config_env() != :test do
 
     repo_opts =
       if System.get_env("DATABASE_SSL") == "true" do
-        Keyword.put(repo_opts, :ssl, verify: :verify_peer, cacerts: :public_key.cacerts_get())
+        ca_opts =
+          case System.get_env("DATABASE_CA_CERT_FILE") do
+            nil -> [cacerts: :public_key.cacerts_get()]
+            path -> [cacertfile: path]
+          end
+
+        Keyword.put(repo_opts, :ssl, [verify: :verify_peer] ++ ca_opts)
       else
         repo_opts
       end

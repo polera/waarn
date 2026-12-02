@@ -37,13 +37,13 @@ ENV MIX_ENV=prod
 
 WORKDIR /app
 
-RUN groupadd --system waarn && \
-    useradd --system --gid waarn --home /app --shell /usr/sbin/nologin waarn
+RUN groupadd --gid 10001 waarn && \
+    useradd --uid 10001 --gid waarn --home /app --no-create-home --shell /usr/sbin/nologin waarn
 
 COPY --from=builder --chown=waarn:waarn /app/_build/prod/rel/waarn ./
 COPY --chown=waarn:waarn waarn.yaml ./waarn.yaml
 
-USER waarn
+USER 10001:10001
 
 EXPOSE 4000 4001
 
