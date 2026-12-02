@@ -1,0 +1,125 @@
+{{- define "waarn.setupContainer" -}}
+{{- $root := .root -}}
+{{- $databaseCA := include "waarn.databaseCASecret" $root -}}
+- name: {{ .action }}
+  image: {{ printf "%s:%s" (required "Set image.repository to the location of your waarn image" $root.Values.image.repository) $root.Values.image.tag | quote }}
+  imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+  command:
+    - /app/bin/waarn
+    - eval
+    {{- if eq .action "migrate" }}
+    - Waarn.Release.migrate()
+    {{- else }}
+    - Waarn.Bootstrap.run()
+    {{- end }}
+  env:
+    {{- range list "SECRET_KEY_BASE" "WAARN_ENCRYPTION_KEY" "WAARN_MASTER_KEY" "RELEASE_COOKIE" }}
+    - name: {{ . }}
+      valueFrom:
+        secretKeyRef:
+          name: {{ include "waarn.runtimeSecret" $root | quote }}
+          key: {{ . }}
+    {{- end }}
+    - name: RELEASE_TMP
+      value: /tmp/waarn
+    - name: DATABASE_URL
+      valueFrom:
+        secretKeyRef:
+          name: {{ include "waarn.databaseSecret" $root | quote }}
+          key: {{ ternary $root.Values.database.secretKey "fqdn-uri" (not (empty $root.Values.database.existingSecret)) | quote }}
+    - name: DATABASE_SSL
+      value: {{ $root.Values.database.ssl | quote }}
+    - name: POOL_SIZE
+      value: {{ $root.Values.database.poolSize | quote }}
+    {{- if $databaseCA }}
+    - name: DATABASE_CA_CERT_FILE
+      value: /etc/waarn/postgresql/ca.crt
+    {{- end }}
+    {{- if eq .action "bootstrap" }}
+    - name: WAARN_BOOTSTRAP_PATH
+      value: /etc/waarn/bootstrap/bootstrap.json
+    {{- end }}
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: [ALL]
+    readOnlyRootFilesystem: true
+  volumeMounts:
+    - name: tmp
+      mountPath: /tmp
+    {{- if $databaseCA }}
+    - name: database-ca
+      mountPath: /etc/waarn/postgresql
+      readOnly: true
+    {{- end }}
+    {{- if eq .action "bootstrap" }}
+    - name: bootstrap
+      mountPath: /etc/waarn/bootstrap
+      readOnly: true
+    {{- end }}
+{{- end -}}
+
+{{- if or .Values.migrations.enabled .Values.bootstrap.existingSecret -}}
+{{- $databaseCA := include "waarn.databaseCASecret" . -}}
+{{- if and .Values.bootstrap.existingSecret (empty .Values.bootstrap.secretKey) -}}
+{{- fail "Set bootstrap.secretKey when bootstrap.existingSecret is configured" -}}
+{{- end -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "waarn.fullname" . }}-{{ ternary "pre-upgrade" "setup" .Release.IsUpgrade }}
+  labels:
+    {{- include "waarn.labels" . | nindent 4 }}
+  {{- if .Release.IsUpgrade }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+  {{- end }}
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrations.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "waarn.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: setup
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      {{- if and .Values.migrations.enabled .Values.bootstrap.existingSecret }}
+      initContainers:
+        {{- include "waarn.setupContainer" (dict "root" . "action" "migrate") | nindent 8 }}
+      {{- end }}
+      containers:
+        {{- include "waarn.setupContainer" (dict "root" . "action" (ternary "bootstrap" "migrate" (not (empty .Values.bootstrap.existingSecret)))) | nindent 8 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if $databaseCA }}
+        - name: database-ca
+          secret:
+            secretName: {{ $databaseCA | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
+        {{- with .Values.bootstrap.existingSecret }}
+        - name: bootstrap
+          secret:
+            secretName: {{ . | quote }}
+            defaultMode: 0440
+            items:
+              - key: {{ $.Values.bootstrap.secretKey | quote }}
+                path: bootstrap.json
+        {{- end }}
+{{- end }}

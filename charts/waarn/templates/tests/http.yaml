@@ -1,0 +1,88 @@
+{{- $name := include "waarn.fullname" . -}}
+{{- $tls := .Values.tls -}}
+{{- $test := $tls.test -}}
+{{- if and $test.caSecret $test.caConfigMap -}}
+{{- fail "Set only one of tls.test.caSecret and tls.test.caConfigMap" -}}
+{{- end -}}
+{{- if and $tls.existingSecret (or $test.caSecret $test.caConfigMap) (empty $test.caKey) -}}
+{{- fail "Set tls.test.caKey when providing a smoke test CA" -}}
+{{- end -}}
+{{- $domain := trimSuffix "." .Values.clusterDomain -}}
+{{- $services := list (dict "name" $name "port" .Values.service.port "path" "/ready") (dict "name" (printf "%s-ops" $name) "port" .Values.opsService.port "path" "/") -}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ $name }}-http
+  labels:
+    {{- include "waarn.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: smoke
+      image: docker.io/curlimages/curl:8.17.0
+      args:
+        - --disable
+        - --fail-early
+        {{- range $index, $service := $services }}
+        {{- if $index }}
+        - --next
+        {{- end }}
+        - --fail
+        - --silent
+        - --show-error
+        - --max-time
+        - "10"
+        {{- if $tls.existingSecret }}
+        {{- $serviceHost := printf "%s.%s.svc.%s" $service.name $.Release.Namespace $domain }}
+        {{- $host := default $serviceHost $test.serverName }}
+        {{- if $test.insecureSkipVerify }}
+        - --insecure
+        {{- end }}
+        {{- if or $test.caSecret $test.caConfigMap }}
+        - --cacert
+        - /etc/waarn/test-ca/ca.crt
+        {{- end }}
+        {{- if $test.serverName }}
+        - --connect-to
+        - {{ printf "%s:%v:%s:%v" $host $service.port $serviceHost $service.port | quote }}
+        {{- end }}
+        - {{ printf "https://%s:%v%s" $host $service.port $service.path | quote }}
+        {{- else }}
+        - {{ printf "http://%s:%v%s" $service.name $service.port $service.path | quote }}
+        {{- end }}
+        {{- end }}
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+        readOnlyRootFilesystem: true
+      {{- if and $tls.existingSecret (or $test.caSecret $test.caConfigMap) }}
+      volumeMounts:
+        - name: test-ca
+          mountPath: /etc/waarn/test-ca
+          readOnly: true
+  volumes:
+    - name: test-ca
+      {{- if $test.caSecret }}
+      secret:
+        secretName: {{ $test.caSecret | quote }}
+        items:
+          - key: {{ $test.caKey | quote }}
+            path: ca.crt
+      {{- else }}
+      configMap:
+        name: {{ $test.caConfigMap | quote }}
+        items:
+          - key: {{ $test.caKey | quote }}
+            path: ca.crt
+      {{- end }}
+      {{- end }}

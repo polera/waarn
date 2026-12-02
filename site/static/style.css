@@ -99,6 +99,12 @@ h2 {
   border-bottom: 1px solid var(--border);
 }
 
+h3 {
+  font-size: 1rem;
+  letter-spacing: -0.01em;
+  margin: 1.5rem 0 0.5rem;
+}
+
 p {
   margin: 0 0 1rem;
 }

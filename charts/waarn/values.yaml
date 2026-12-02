@@ -1,0 +1,113 @@
+replicaCount: 1
+
+image:
+  repository: ""
+  tag: "local"
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+clusterDomain: cluster.local
+
+existingSecret: ""
+
+tls:
+  existingSecret: ""
+  test:
+    serverName: ""
+    caSecret: ""
+    caConfigMap: ""
+    caKey: ca.crt
+    insecureSkipVerify: false
+
+service:
+  type: ClusterIP
+  port: 4000
+  annotations: {}
+opsService:
+  port: 4001
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: ""
+  tlsSecret: ""
+
+config:
+  existingConfigMap: ""
+
+migrations:
+  enabled: false
+  backoffLimit: 15
+  activeDeadlineSeconds: 900
+
+bootstrap:
+  existingSecret: ""
+  secretKey: bootstrap.json
+
+extraEnv: []
+resources: {}
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+podDisruptionBudget:
+  enabled: false
+  minAvailable: ""
+  maxUnavailable: ""
+  unhealthyPodEvictionPolicy: ""
+
+serviceMonitor:
+  enabled: false
+  namespace: ""
+  labels: {}
+  annotations: {}
+  interval: 30s
+  scrapeTimeout: ""
+  honorLabels: false
+  tlsConfig: {}
+  tokenSecret:
+    name: ""
+    key: OPS_METRICS_TOKEN
+  relabelings: []
+  metricRelabelings: []
+
+database:
+  existingSecret: ""
+  secretKey: DATABASE_URL
+  ssl: true
+  caSecret: ""
+  poolSize: 10
+
+cache:
+  existingSecret: ""
+  secretKey: VALKEY_URL
+
+postgresql:
+  enabled: true
+  version:
+    postgresql: "17"
+  cluster:
+    instances: 1
+    enableSuperuserAccess: false
+    initdb:
+      database: waarn
+      owner: waarn
+
+valkey:
+  enabled: true
+  auth:
+    enabled: true
+    usersExistingSecret: '{{ .Release.Name }}-valkey-password'
+    aclUsers:
+      default:
+        passwordKey: VALKEY_PASSWORD
+        permissions: "~* &* +@all"
+  networkPolicy:
+    enabled: true
+    allowExternal: false

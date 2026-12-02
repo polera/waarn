@@ -23,6 +23,22 @@ services:
       timeout: 5s
       retries: 10
 
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["/app/bin/waarn", "eval", "Waarn.Release.migrate()"]
+    environment:
+      DATABASE_URL: ecto://${POSTGRES_USER:-waarn}:${POSTGRES_PASSWORD:-waarn}@postgres:5432/${POSTGRES_DB:-waarn}
+      WAARN_ALLOW_INSECURE_DEV: ${WAARN_ALLOW_INSECURE_DEV:-true}
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE:-}
+      WAARN_ENCRYPTION_KEY: ${WAARN_ENCRYPTION_KEY:-waarn_local_dev_encryption_key}
+      WAARN_MASTER_KEY: ${WAARN_MASTER_KEY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   waarn1:
     build:
       context: .
@@ -57,6 +73,8 @@ services:
         condition: service_healthy
       valkey:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   waarn2:
     build:
@@ -92,3 +110,5 @@ services:
         condition: service_healthy
       valkey:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully

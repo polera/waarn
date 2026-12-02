@@ -1,0 +1,15 @@
+{
+  "organization": {
+    "name": "Example"
+  },
+  "team": {
+    "name": "Platform"
+  },
+  "user": {
+    "email": "admin@example.com",
+    "role": "org_admin"
+  },
+  "virtual_key": {
+    "key": "REPLACE_ME"
+  }
+}

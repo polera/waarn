@@ -1,0 +1,232 @@
+{{- $name := include "waarn.fullname" . -}}
+{{- $runtimeSecret := include "waarn.runtimeSecret" . -}}
+{{- $databaseCA := include "waarn.databaseCASecret" . -}}
+{{- $configMap := .Values.config.existingConfigMap -}}
+{{- if and .Values.postgresql.enabled (ne (include "cluster.namespace" .Subcharts.postgresql) .Release.Namespace) -}}
+{{- fail "Bundled PostgreSQL must share the waarn release namespace" -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "waarn.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "waarn.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "waarn.selectorLabels" . | nindent 8 }}
+        {{- if .Values.valkey.enabled }}
+        {{ include "valkey.networkPolicy.clientLabel" .Subcharts.valkey }}: "true"
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "1"
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: waarn
+          image: {{ printf "%s:%s" (required "Set image.repository to the location of your waarn image" .Values.image.repository) .Values.image.tag | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            readOnlyRootFilesystem: true
+          ports:
+            - name: api
+              containerPort: 4000
+            - name: ops
+              containerPort: 4001
+          env:
+            {{- range list "SECRET_KEY_BASE" "WAARN_ENCRYPTION_KEY" "WAARN_MASTER_KEY" "RELEASE_COOKIE" }}
+            - name: {{ . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $runtimeSecret | quote }}
+                  key: {{ . }}
+            {{- end }}
+            {{- if and .Values.serviceMonitor.enabled .Values.serviceMonitor.tokenSecret.name .Values.serviceMonitor.tokenSecret.key (or (empty .Values.serviceMonitor.namespace) (eq .Values.serviceMonitor.namespace .Release.Namespace)) }}
+            - name: OPS_METRICS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.serviceMonitor.tokenSecret.name | quote }}
+                  key: {{ .Values.serviceMonitor.tokenSecret.key | quote }}
+            {{- else }}
+            - name: OPS_METRICS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $runtimeSecret | quote }}
+                  key: OPS_METRICS_TOKEN
+                  optional: true
+            {{- end }}
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: RELEASE_DISTRIBUTION
+              value: name
+            - name: RELEASE_NODE
+              value: waarn@$(POD_IP)
+            - name: RELEASE_TMP
+              value: /tmp/waarn
+            - name: CLUSTER_STRATEGY
+              value: dns
+            - name: CLUSTER_DNS_QUERY
+              value: {{ printf "%s-cluster.%s.svc.%s." $name .Release.Namespace (trimSuffix "." .Values.clusterDomain) | quote }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "waarn.databaseSecret" . | quote }}
+                  key: {{ ternary .Values.database.secretKey "fqdn-uri" (not (empty .Values.database.existingSecret)) | quote }}
+            - name: DATABASE_SSL
+              value: {{ .Values.database.ssl | quote }}
+            - name: POOL_SIZE
+              value: {{ .Values.database.poolSize | quote }}
+            {{- if .Values.tls.existingSecret }}
+            - name: TLS_CERT_FILE
+              value: /etc/waarn/tls/tls.crt
+            - name: TLS_KEY_FILE
+              value: /etc/waarn/tls/tls.key
+            {{- end }}
+            {{- if $databaseCA }}
+            - name: DATABASE_CA_CERT_FILE
+              value: /etc/waarn/postgresql/ca.crt
+            {{- end }}
+            {{- if .Values.cache.existingSecret }}
+            - name: VALKEY_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.cache.existingSecret | quote }}
+                  key: {{ .Values.cache.secretKey | quote }}
+            {{- else if .Values.valkey.enabled }}
+            - name: VALKEY_URL
+              value: {{ include "waarn.valkeyURL" . | quote }}
+            {{- if .Values.valkey.auth.enabled }}
+            {{- $defaultUser := required "Set cache.existingSecret or configure the Valkey default user in valkey.auth.aclUsers" .Values.valkey.auth.aclUsers.default }}
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  {{- if .Values.valkey.auth.usersExistingSecret }}
+                  name: {{ tpl .Values.valkey.auth.usersExistingSecret .Subcharts.valkey | quote }}
+                  key: {{ default "default" $defaultUser.passwordKey | quote }}
+                  {{- else }}
+                  name: {{ printf "%s-auth" (include "valkey.fullname" .Subcharts.valkey) | quote }}
+                  key: default-password
+                  {{- end }}
+            {{- end }}
+            {{- else }}
+            {{- fail "Set cache.existingSecret when valkey.enabled is false" }}
+            {{- end }}
+            {{- if $configMap }}
+            - name: WAARN_CONFIG_PATH
+              value: /etc/waarn/config/waarn.yaml
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /health
+              port: api
+              {{- if .Values.tls.existingSecret }}
+              scheme: HTTPS
+              {{- end }}
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: api
+              {{- if .Values.tls.existingSecret }}
+              scheme: HTTPS
+              {{- end }}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: api
+              {{- if .Values.tls.existingSecret }}
+              scheme: HTTPS
+              {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.tls.existingSecret }}
+            - name: tls
+              mountPath: /etc/waarn/tls
+              readOnly: true
+            {{- end }}
+            {{- if $databaseCA }}
+            - name: database-ca
+              mountPath: /etc/waarn/postgresql
+              readOnly: true
+            {{- end }}
+            {{- if $configMap }}
+            - name: config
+              mountPath: /etc/waarn/config
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.tls.existingSecret }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.existingSecret | quote }}
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        {{- end }}
+        {{- if $databaseCA }}
+        - name: database-ca
+          secret:
+            secretName: {{ $databaseCA | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
+        {{- if $configMap }}
+        - name: config
+          configMap:
+            name: {{ $configMap | quote }}
+            items:
+              - key: waarn.yaml
+                path: waarn.yaml
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
