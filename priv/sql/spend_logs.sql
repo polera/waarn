@@ -16,6 +16,7 @@ INSERT INTO spend_logs (
   spend_usd,
   latency_ms,
   status,
+  error_detail,
   inserted_at
 )
 VALUES (
@@ -35,6 +36,7 @@ VALUES (
   :spend_usd,
   :latency_ms,
   :status,
+  :error_detail,
   :inserted_at
 );
 
@@ -86,6 +88,7 @@ SELECT
   spend_usd,
   latency_ms,
   status,
+  error_detail,
   inserted_at
 FROM spend_logs
 ORDER BY inserted_at DESC
@@ -109,6 +112,7 @@ SELECT
   spend_usd,
   latency_ms,
   status,
+  error_detail,
   inserted_at
 FROM spend_logs
 WHERE (CAST(:organization_id AS uuid) IS NULL OR organization_id = CAST(:organization_id AS uuid))

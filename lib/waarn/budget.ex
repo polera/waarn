@@ -96,6 +96,7 @@ defmodule Waarn.Budget do
       spend_usd: spend_usd,
       latency_ms: latency_ms,
       status: status,
+      error_detail: opts[:error_detail],
       inserted_at: DateTime.utc_now()
     }
 

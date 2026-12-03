@@ -4,6 +4,22 @@ defmodule Waarn.Router do
   alias Waarn.Provider.{Anthropic, Bedrock, OpenAI, OpenRouter, Vertex}
   alias Waarn.Router.{Balancer, DeploymentTracker}
 
+  @max_error_detail_bytes 1024
+  @sensitive_fields ~w(api_key access_token aws_access_key_id aws_secret_access_key aws_session_token credentials_file)a
+  @transport_reasons ~w(timeout closed econnrefused econnreset enetunreach ehostunreach nxdomain
+                        protocol_not_negotiated)a
+  @config_error_messages [
+    "missing aws_secret_access_key for bedrock deployment",
+    "missing aws_access_key_id for bedrock deployment",
+    "missing aws credentials for bedrock deployment",
+    "missing aws credentials for bedrock deployment (configure a credential or set WAARN_AWS_IAM_AUTH=true)",
+    "missing project_id for vertex deployment",
+    "gcp workload identity auth is disabled (set WAARN_GCP_WIF_AUTH=true)",
+    "vertex credentials unavailable or invalid",
+    "vertex authentication failed",
+    "missing credentials for vertex deployment (configure a credential or set WAARN_GCP_WIF_AUTH=true)"
+  ]
+
   def chat_completion(params, opts \\ []) do
     principal = Keyword.get(opts, :principal)
 
@@ -137,7 +153,13 @@ defmodule Waarn.Router do
     settings = Config.router_settings()
 
     with {:ok, candidate_plan} <- build_candidate_plan(model_name, settings, principal) do
-      execute_plan(candidate_plan, endpoint, settings, opts, fun)
+      execute_plan(
+        candidate_plan,
+        endpoint,
+        settings,
+        Keyword.put(opts, :request_params, params),
+        fun
+      )
     end
   end
 
@@ -186,6 +208,7 @@ defmodule Waarn.Router do
        ) do
     case provider_module(deployment.provider) do
       {:error, reason} ->
+        record_spend(deployment, %{}, 0, :error, opts, reason)
         {:error, reason}
 
       {:ok, mod} ->
@@ -217,7 +240,9 @@ defmodule Waarn.Router do
         execute_attempt(mod, resolved_deployment, endpoint, settings, attempts_left, opts, fun)
 
       {:error, reason} ->
-        {:error, {:config_error, "invalid upstream url: #{reason}"}}
+        error = {:config_error, "invalid upstream url: #{reason}"}
+        record_spend(resolved_deployment, %{}, 0, :error, opts, {:invalid_upstream_url, reason})
+        {:error, error}
     end
   end
 
@@ -256,17 +281,17 @@ defmodule Waarn.Router do
           if attempts_left > 1 and not DeploymentTracker.in_cooldown?(deployment.id) do
             run_with_retries(mod, deployment, endpoint, settings, attempts_left - 1, opts, fun)
           else
-            record_spend(deployment, %{}, latency_ms, :error, opts)
+            record_spend(deployment, %{}, latency_ms, :error, opts, reason)
             {:error, reason}
           end
         else
-          record_spend(deployment, %{}, latency_ms, :error, opts)
+          record_spend(deployment, %{}, latency_ms, :error, opts, reason)
           {:error, reason}
         end
     end
   end
 
-  defp record_spend(deployment, resp, latency_ms, status, opts) do
+  defp record_spend(deployment, resp, latency_ms, status, opts, reason \\ nil) do
     usage =
       case resp do
         %{"usage" => u} when is_map(u) -> u
@@ -287,9 +312,118 @@ defmodule Waarn.Router do
       total_tokens: Map.get(usage, "total_tokens", 0),
       cost_usd: Map.get(usage, "cost"),
       latency_ms: latency_ms,
-      status: status
+      status: status,
+      error_detail: sanitize_detail(error_detail(reason), deployment, opts[:request_params])
     )
   end
+
+  defp error_detail(nil), do: nil
+
+  defp error_detail({:upstream_error, status, body}) when status in 100..999 do
+    error =
+      case body do
+        %{"error" => error} when is_map(error) -> error
+        %{"error" => error} when is_binary(error) -> %{"message" => error}
+        _ -> body
+      end
+
+    fields =
+      if is_map(error) do
+        [
+          upstream_field("type", error["type"]),
+          upstream_field("code", error["code"]),
+          upstream_field("status", error["status"]),
+          upstream_field("message", error["message"])
+        ]
+      else
+        []
+      end
+
+    ["upstream HTTP #{status}" | Enum.reject(fields, &is_nil/1)] |> Enum.join("; ")
+  end
+
+  defp error_detail({:transport_error, %{__struct__: mod, reason: reason}})
+       when mod in [Req.TransportError, Mint.TransportError, Finch.TransportError],
+       do: transport_detail(reason)
+
+  defp error_detail({:transport_error, reason}), do: transport_detail(reason)
+
+  defp error_detail({:invalid_upstream_url, reason})
+       when reason in [:invalid_upstream_url, :insecure_upstream_scheme, :blocked_upstream_host],
+       do: "config error: invalid upstream url (#{reason})"
+
+  defp error_detail({:config_error, message}) when message in @config_error_messages,
+    do: "config error: #{message}"
+
+  defp error_detail({:config_error, _}), do: "config error"
+  defp error_detail({:unsupported_provider, _}), do: "unsupported provider"
+  defp error_detail({:invalid_request, _}), do: "invalid request"
+  defp error_detail(_), do: "request failed"
+
+  defp upstream_field(name, value) when is_binary(value) and value != "",
+    do: "#{name}: #{value}"
+
+  defp upstream_field(_, _), do: nil
+
+  defp sanitize_detail(nil, _, _), do: nil
+
+  defp sanitize_detail(detail, deployment, params) do
+    secrets =
+      (Enum.map(@sensitive_fields, &deployment[&1]) ++ Map.values(deployment[:headers] || %{}))
+      |> Enum.filter(&(is_binary(&1) and byte_size(&1) > 0))
+
+    request_values = Enum.filter(request_values(params), &(byte_size(&1) >= 4))
+
+    detail =
+      (secrets ++ request_values)
+      |> Enum.uniq()
+      |> Enum.sort_by(&byte_size/1, :desc)
+      |> Enum.reduce(String.replace_invalid(detail), fn value, text ->
+        text = String.replace(text, value, "[REDACTED]")
+
+        case Jason.encode(value) do
+          {:ok, encoded} -> String.replace(text, String.trim(encoded, "\""), "[REDACTED]")
+          {:error, _} -> text
+        end
+      end)
+
+    detail
+    |> String.replace(~r/https?:\/\/[^\s"'<>]+/iu, "[REDACTED URL]")
+    |> String.replace(~r/\bBearer\s+[^\s,;"']+/iu, "Bearer [REDACTED]")
+    |> String.replace(
+      ~r/\b(authorization|proxy-authorization|x-api-key|x-auth-token|api[-_ ]?key|access[-_ ]?token|token|secret|password|aws[-_ ]?secret[-_ ]?access[-_ ]?key)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\r\n,;}]+)/iu,
+      "\\1: [REDACTED]"
+    )
+    |> String.replace(~r/\b(?:sk|pk)-[A-Za-z0-9_-]{8,}\b/u, "[REDACTED]")
+    |> String.replace(~r/[\x00-\x1f\x7f]/u, " ")
+    |> truncate_detail()
+  end
+
+  defp request_values(value) when is_binary(value), do: [value]
+  defp request_values(value) when is_list(value), do: Enum.flat_map(value, &request_values/1)
+
+  defp request_values(value) when is_map(value) and not is_struct(value) do
+    value
+    |> Map.drop(["model", "role"])
+    |> Map.values()
+    |> Enum.flat_map(&request_values/1)
+  end
+
+  defp request_values(_), do: []
+
+  defp truncate_detail(detail) when byte_size(detail) <= @max_error_detail_bytes, do: detail
+
+  defp truncate_detail(detail) do
+    detail
+    |> binary_part(0, @max_error_detail_bytes - 3)
+    |> String.replace_invalid("")
+    |> Kernel.<>("...")
+  end
+
+  defp transport_detail(reason) when reason in @transport_reasons,
+    do: "transport error: #{reason}"
+
+  defp transport_detail(_), do: "transport error"
 
   defp retryable_error?({:upstream_error, status, _}) when status == 429 or status >= 500,
     do: true

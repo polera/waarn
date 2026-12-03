@@ -327,7 +327,7 @@ th,
 td {
   text-align: left;
   vertical-align: middle;
-  padding: 0.6rem 0.65rem;
+  padding: 0.45rem 0.5rem;
   border-bottom: 1px solid var(--border);
 }
 
@@ -390,6 +390,30 @@ th {
 .pill-error {
   background: var(--err-bg);
   color: var(--err-fg);
+}
+
+.error-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.error-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.error-detail-row pre {
+  margin: 0.5rem 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .login-wrap {
@@ -594,4 +618,29 @@ input[readonly] {
   height: 1.95rem;
   padding: 0.2rem 0.5rem;
   font-size: 0.8rem;
+}
+
+.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.cell-truncate {
+  max-width: 16rem;
+}
+
+.cell-truncate > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cell-sub {
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.error-chevron {
+  color: var(--muted);
 }

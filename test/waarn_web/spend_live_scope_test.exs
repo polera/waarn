@@ -6,14 +6,16 @@ defmodule WaarnWeb.SpendLiveScopeTest do
   import Phoenix.ConnTest
   import Phoenix.LiveViewTest
 
-  alias Waarn.{Auth, SpendLogger}
+  alias Waarn.{Auth, RateLimit, SpendLogger}
 
   setup do
+    RateLimit.reset()
     Auth.reset()
     SpendLogger.reset()
     Auth.put_master_key("spend-live-master")
 
     on_exit(fn ->
+      RateLimit.reset()
       Auth.put_master_key(nil)
       Auth.reset()
       SpendLogger.reset()
@@ -90,6 +92,82 @@ defmodule WaarnWeb.SpendLiveScopeTest do
       assert html =~ "another-local-model"
       refute html =~ "another-foreign-model"
     end
+  end
+
+  test "error details expand and remain scoped during live updates", ctx do
+    id = Ecto.UUID.generate()
+
+    log("local-error", %{
+      id: id,
+      user_id: ctx.local.id,
+      status: "error",
+      error_detail: "Provider rejected <request>"
+    })
+
+    log("old-error", %{user_id: ctx.local.id, status: "error"})
+
+    log("foreign-error", %{
+      user_id: ctx.foreign.id,
+      status: "error",
+      error_detail: "foreign secret"
+    })
+
+    log("successful", %{user_id: ctx.local.id})
+
+    {:ok, dash, html} = live(log_in(ctx.admin), "/")
+    assert has_element?(dash, "#error-detail-#{id}[hidden]", "Provider rejected <request>")
+    assert has_element?(dash, "button[phx-value-id='#{id}'][aria-expanded='false']")
+    assert html =~ "Provider rejected &lt;request&gt;"
+    refute html =~ "foreign secret"
+    assert has_element?(dash, ".error-detail-row", "No error details available for this request.")
+    assert length(Regex.scan(~r/class="error-toggle"/, html)) == 2
+
+    dash |> element("button[phx-value-id='#{id}']") |> render_click()
+    assert has_element?(dash, "#error-detail-#{id}:not([hidden])", "Provider rejected <request>")
+    assert has_element?(dash, "button[phx-value-id='#{id}'][aria-expanded='true']")
+
+    log("live-update", %{user_id: ctx.local.id})
+    assert has_element?(dash, "#error-detail-#{id}:not([hidden])")
+
+    dash |> element("button[phx-value-id='#{id}']") |> render_click()
+    assert has_element?(dash, "#error-detail-#{id}[hidden]")
+
+    {:ok, reopened, _html} = live(log_in(ctx.admin), "/")
+    reopened |> element("button[phx-value-id='#{id}']") |> render_click()
+
+    assert has_element?(
+             reopened,
+             "#error-detail-#{id}:not([hidden])",
+             "Provider rejected <request>"
+           )
+  end
+
+  test "usage audit logs expand error details", ctx do
+    id = Ecto.UUID.generate()
+
+    log("usage-error", %{
+      id: id,
+      user_id: ctx.local.id,
+      status: "error",
+      error_detail: "Quota exceeded"
+    })
+
+    log("foreign-error", %{
+      user_id: ctx.foreign.id,
+      status: "error",
+      error_detail: "foreign secret"
+    })
+
+    {:ok, usage, html} = live(log_in(ctx.admin), "/usage")
+    refute html =~ "foreign secret"
+    assert has_element?(usage, "#error-detail-#{id}[hidden]", "Quota exceeded")
+
+    usage |> element("button[phx-value-id='#{id}']") |> render_click()
+    assert has_element?(usage, "#error-detail-#{id}:not([hidden])", "Quota exceeded")
+    assert has_element?(usage, "button[phx-value-id='#{id}'][aria-expanded='true']")
+
+    log("live-update", %{user_id: ctx.local.id})
+    assert has_element?(usage, "#error-detail-#{id}:not([hidden])")
   end
 
   test "global admins see spend across organizations and master requests", ctx do

@@ -12,7 +12,11 @@ defmodule WaarnWeb.UsageLive do
 
     {:ok,
      socket
-     |> assign(active_tab: :usage, filters: SpendFilters.parse_params(%{}))
+     |> assign(
+       active_tab: :usage,
+       filters: SpendFilters.parse_params(%{}),
+       expanded_errors: MapSet.new()
+     )
      |> reload()}
   end
 
@@ -25,6 +29,11 @@ defmodule WaarnWeb.UsageLive do
   @impl true
   def handle_info({:spend_logged, _entry}, socket) do
     {:noreply, reload(socket)}
+  end
+
+  @impl true
+  def handle_event("toggle_error", %{"id" => id}, socket) do
+    {:noreply, SpendFilters.toggle_error(socket, id)}
   end
 
   @impl true
@@ -116,12 +125,11 @@ defmodule WaarnWeb.UsageLive do
                 <tr>
                   <th>Time (UTC)</th>
                   <th>User</th>
-                  <th>Model</th>
-                  <th>Provider</th>
+                  <th>Model / Provider</th>
                   <th title="Agent harness and version reported by the request's User-Agent">Agent Harness</th>
-                  <th>Prompt / Completion</th>
-                  <th>Latency</th>
-                  <th>Spend</th>
+                  <th class="num">Prompt / Completion</th>
+                  <th class="num">Latency</th>
+                  <th class="num">Spend</th>
                   <th>Status</th>
                 </tr>
               </thead>
@@ -130,14 +138,17 @@ defmodule WaarnWeb.UsageLive do
                   <tr>
                     <td class="mono"><%= SpendFilters.format_timestamp(log.inserted_at) %></td>
                     <td class="mono"><SpendFilters.log_user_link log={log} user_map={@user_map} key_map={@key_map} org_id={@access_org_id} /></td>
-                    <td class="mono"><%= log.model_name %></td>
-                    <td><%= log.provider %></td>
+                    <td class="cell-truncate" title={"#{log.model_name} (#{log.provider})"}>
+                      <span class="mono"><%= log.model_name %></span>
+                      <span class="cell-sub"><%= log.provider %></span>
+                    </td>
                     <td><%= SpendFilters.format_agent_harness(log) %></td>
-                    <td class="mono"><%= log.prompt_tokens %> / <%= log.completion_tokens %></td>
-                    <td class="mono"><%= log.latency_ms %>ms</td>
-                    <td class="mono">$<%= :erlang.float_to_binary(log.spend_usd * 1.0, decimals: 6) %></td>
-                    <td><span class={"pill pill-#{log.status}"}><%= log.status %></span></td>
+                    <td class="mono num"><%= log.prompt_tokens %> / <%= log.completion_tokens %></td>
+                    <td class="mono num"><%= log.latency_ms %>ms</td>
+                    <td class="mono num">$<%= :erlang.float_to_binary(log.spend_usd * 1.0, decimals: 6) %></td>
+                    <td><SpendFilters.status_cell log={log} expanded={MapSet.member?(@expanded_errors, log.id)} /></td>
                   </tr>
+                  <SpendFilters.error_detail_row log={log} expanded={MapSet.member?(@expanded_errors, log.id)} colspan={8} />
                 <% end %>
               </tbody>
             </table>
@@ -156,6 +167,9 @@ defmodule WaarnWeb.UsageLive do
 
   defp reload(socket) do
     %{filters: filters, access_org_id: org_id} = socket.assigns
-    assign(socket, SpendFilters.load(filters, org_id, include_by_model: true))
+
+    socket
+    |> assign(SpendFilters.load(filters, org_id, include_by_model: true))
+    |> SpendFilters.retain_visible_errors()
   end
 end

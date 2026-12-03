@@ -2,7 +2,7 @@ defmodule Waarn.SpendLoggerTest do
   use ExUnit.Case, async: false
 
   alias Ecto.Adapters.SQL.Sandbox
-  alias Waarn.{Auth, Repo, SpendLogger}
+  alias Waarn.{Auth, Budget, Repo, SpendLogger}
   alias WaarnWeb.SpendFilters
 
   setup do
@@ -34,6 +34,47 @@ defmodule Waarn.SpendLoggerTest do
     }
 
     SpendLogger.log(Map.merge(base, attrs))
+  end
+
+  test "buffers error details and defaults omitted details to nil" do
+    detail = "Provider rejected the request"
+
+    assert %{id: failed_id, error_detail: ^detail} =
+             Budget.record_request(status: "error", error_detail: detail)
+
+    assert :ok = log_entry(%{})
+
+    assert [
+             %{status: "ok", error_detail: nil},
+             %{id: ^failed_id, status: "error", error_detail: ^detail}
+           ] = SpendLogger.list_recent()
+  end
+
+  @tag skip: if(is_nil(System.get_env("WAARN_TEST_DATABASE_URL")), do: "No test database URL")
+  test "round-trips nullable error details through Postgres queries and hydration" do
+    start_repo()
+
+    detail = "Provider error: " <> String.duplicate("requête refusée\n", 20)
+    now = DateTime.utc_now()
+    failed_id = Ecto.UUID.generate()
+    successful_id = Ecto.UUID.generate()
+
+    assert :ok =
+             log_entry(%{id: failed_id, status: "error", error_detail: detail, inserted_at: now})
+
+    assert :ok = log_entry(%{id: successful_id, inserted_at: DateTime.add(now, 1, :second)})
+    assert :ok = SpendLogger.flush_now()
+    assert :ok = SpendLogger.reset()
+
+    assert %{entries: entries} = SpendLogger.query()
+
+    assert [
+             %{id: ^successful_id, status: "ok", error_detail: nil},
+             %{id: ^failed_id, status: "error", error_detail: ^detail}
+           ] = entries
+
+    assert :ok = SpendLogger.hydrate_from_repo()
+    assert SpendLogger.list_recent() == entries
   end
 
   test "filters by user_id, unassigned, model, and date range" do
