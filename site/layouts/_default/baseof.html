@@ -4,12 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ .Site.Title }}</title>
-  <link rel="icon" type="image/svg+xml" href="/logo.svg">
-  <link rel="stylesheet" href="/style.css">
+  <meta name="description" content="{{ .Description }}">
+  <link rel="icon" type="image/svg+xml" href="{{ "logo.svg" | relURL }}">
+  <link rel="stylesheet" href="{{ "style.css" | relURL }}">
 </head>
 <body>
-  <main>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <div class="site-shell">
     {{ block "main" . }}{{ end }}
-  </main>
+  </div>
 </body>
 </html>
