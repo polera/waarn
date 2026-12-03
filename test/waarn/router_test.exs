@@ -170,6 +170,134 @@ defmodule Waarn.RouterTest do
     refute DeploymentTracker.in_cooldown?("primary-400")
   end
 
+  test "logs bounded provider details without credentials or echoed request content" do
+    bypass = Bypass.open()
+
+    message =
+      "Context length exceeded for model special-model; prompt: private prompt; " <>
+        "authorization: Bearer hidden-token; " <> String.duplicate("x", 2000)
+
+    body = %{
+      "error" => %{"message" => message, "code" => "context_length_exceeded"},
+      "headers" => %{"authorization" => "other-secret"}
+    }
+
+    Bypass.expect_once(bypass, "POST", "/v1/chat/completions", fn conn ->
+      conn
+      |> Plug.Conn.put_resp_content_type("application/json")
+      |> Plug.Conn.resp(400, Jason.encode!(body))
+    end)
+
+    Waarn.Config.put_models([
+      %{
+        id: "detail",
+        model_name: "detail-model",
+        provider: :openai,
+        model: "special-model",
+        api_base: "http://localhost:#{bypass.port}/v1",
+        api_key: "hidden-token",
+        headers: %{"x-custom" => "other-secret"}
+      }
+    ])
+
+    Waarn.Config.put_router_settings(%{num_retries: 0})
+    Waarn.SpendLogger.reset()
+
+    params = %{
+      "model" => "detail-model",
+      "messages" => [%{"role" => "user", "content" => "private prompt"}]
+    }
+
+    assert {:error, {:upstream_error, 400, ^body}} = Waarn.Router.chat_completion(params)
+    assert [%{status: "error", error_detail: detail}] = Waarn.SpendLogger.list_recent()
+    assert detail =~ "Context length exceeded for model special-model"
+    assert detail =~ "context_length_exceeded"
+    assert byte_size(detail) <= 1024
+    refute detail =~ "private prompt"
+    refute detail =~ "hidden-token"
+    refute detail =~ "other-secret"
+  end
+
+  test "records only the final retry error while preserving retries" do
+    bypass = Bypass.open()
+    test_pid = self()
+
+    Bypass.expect(bypass, "POST", "/v1/chat/completions", fn conn ->
+      send(test_pid, :attempt)
+
+      conn
+      |> Plug.Conn.put_resp_content_type("application/json")
+      |> Plug.Conn.resp(
+        503,
+        Jason.encode!(%{"error" => %{"message" => "model temporarily unavailable"}})
+      )
+    end)
+
+    Waarn.Config.put_models([
+      %{
+        id: "retry-detail",
+        model_name: "retry-detail",
+        provider: :openai,
+        model: "m",
+        api_base: "http://localhost:#{bypass.port}/v1"
+      }
+    ])
+
+    Waarn.Config.put_router_settings(%{num_retries: 1, failure_threshold: 5})
+    Waarn.SpendLogger.reset()
+
+    assert {:error, {:upstream_error, 503, _}} =
+             Waarn.Router.chat_completion(%{"model" => "retry-detail"})
+
+    assert_receive :attempt
+    assert_receive :attempt
+    refute_receive :attempt
+    assert [%{status: "error", error_detail: detail}] = Waarn.SpendLogger.list_recent()
+    assert detail =~ "model temporarily unavailable"
+  end
+
+  test "logs transport and upstream URL configuration errors safely" do
+    bypass = Bypass.open()
+    Bypass.down(bypass)
+
+    Waarn.Config.put_models([
+      %{
+        id: "transport",
+        model_name: "transport",
+        provider: :openai,
+        model: "m",
+        api_base: "http://localhost:#{bypass.port}/v1"
+      }
+    ])
+
+    Waarn.Config.put_router_settings(%{num_retries: 0})
+    Waarn.SpendLogger.reset()
+
+    assert {:error, {:transport_error, _}} =
+             Waarn.Router.chat_completion(%{"model" => "transport"})
+
+    assert [%{error_detail: "transport error" <> _}] = Waarn.SpendLogger.list_recent()
+
+    Waarn.Config.put_models([
+      %{
+        id: "invalid-url",
+        model_name: "invalid-url",
+        provider: :openai,
+        model: "m",
+        api_base: "http://user:secret@localhost/v1"
+      }
+    ])
+
+    Waarn.SpendLogger.reset()
+
+    assert {:error, {:config_error, _}} =
+             Waarn.Router.chat_completion(%{"model" => "invalid-url"})
+
+    assert [%{error_detail: detail}] = Waarn.SpendLogger.list_recent()
+    assert detail =~ "invalid upstream url"
+    refute detail =~ "secret"
+  end
+
   test "least_latency routes to faster deployment" do
     slow = Bypass.open()
     fast = Bypass.open()

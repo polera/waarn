@@ -292,6 +292,69 @@ defmodule WaarnWeb.SpendFilters do
     """
   end
 
+  def toggle_error(socket, id) do
+    if Enum.any?(socket.assigns.entries, &(&1.id == id and &1.status == "error")) do
+      expanded = socket.assigns.expanded_errors
+
+      toggled =
+        if MapSet.member?(expanded, id),
+          do: MapSet.delete(expanded, id),
+          else: MapSet.put(expanded, id)
+
+      assign(socket, expanded_errors: toggled)
+    else
+      socket
+    end
+  end
+
+  def retain_visible_errors(socket) do
+    visible_ids = MapSet.new(socket.assigns.entries, & &1.id)
+
+    assign(socket,
+      expanded_errors: MapSet.intersection(socket.assigns.expanded_errors, visible_ids)
+    )
+  end
+
+  attr :log, :map, required: true
+  attr :expanded, :boolean, required: true
+
+  def status_cell(assigns) do
+    ~H"""
+    <%= if @log.status == "error" do %>
+      <button
+        type="button"
+        class="error-toggle"
+        phx-click="toggle_error"
+        phx-value-id={@log.id}
+        aria-expanded={to_string(@expanded)}
+        aria-controls={"error-detail-#{@log.id}"}
+        aria-label={if @expanded, do: "Hide error details", else: "Show error details"}
+        title={if @expanded, do: "Hide error details", else: "Show error details"}
+      >
+        <span class="pill pill-error">error</span>
+        <span class="error-chevron" aria-hidden="true"><%= if @expanded, do: "▾", else: "▸" %></span>
+      </button>
+    <% else %>
+      <span class={"pill pill-#{@log.status}"}><%= @log.status %></span>
+    <% end %>
+    """
+  end
+
+  attr :log, :map, required: true
+  attr :expanded, :boolean, required: true
+  attr :colspan, :integer, required: true
+
+  def error_detail_row(assigns) do
+    ~H"""
+    <tr :if={@log.status == "error"} id={"error-detail-#{@log.id}"} class="error-detail-row" hidden={!@expanded}>
+      <td colspan={@colspan}>
+        <strong>Error details</strong>
+        <pre><%= @log[:error_detail] || "No error details available for this request." %></pre>
+      </td>
+    </tr>
+    """
+  end
+
   attr :page, :integer, required: true
   attr :total_pages, :integer, required: true
   attr :total_count, :integer, required: true

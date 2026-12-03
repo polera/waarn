@@ -23,7 +23,7 @@ defmodule Waarn.SpendLogger do
 
   def log(entry) when is_map(entry) do
     entry =
-      %{agent_harness: nil, agent_version: nil}
+      %{agent_harness: nil, agent_version: nil, error_detail: nil}
       |> Map.merge(entry)
       |> Map.merge(resolve_attribution(entry))
 

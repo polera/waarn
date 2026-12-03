@@ -4,16 +4,18 @@ defmodule WaarnWeb.UserUsageLiveTest do
   import Phoenix.ConnTest
   import Phoenix.LiveViewTest
 
-  alias Waarn.{Auth, SpendLogger}
+  alias Waarn.{Auth, RateLimit, SpendLogger}
 
   @endpoint WaarnWeb.OpsEndpoint
 
   setup do
+    RateLimit.reset()
     Auth.reset()
     Auth.put_master_key("usage-master-key")
     SpendLogger.reset()
 
     on_exit(fn ->
+      RateLimit.reset()
       Auth.put_master_key(nil)
       Auth.reset()
       SpendLogger.reset()
