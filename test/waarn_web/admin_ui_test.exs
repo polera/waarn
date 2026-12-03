@@ -730,7 +730,20 @@ defmodule WaarnWeb.AdminUITest do
   end
 
   test "creates, updates, and deletes model deployments in ModelsLive", %{conn: conn} do
+    assert {:ok, _} =
+             Credentials.put_credential("openai-default", "openai", %{api_key: "sk-test"})
+
+    assert {:ok, _} =
+             Credentials.put_credential("anthropic-default", "anthropic", %{api_key: "sk-test"})
+
     {:ok, view, _html} = live(conn, "/models")
+    assert has_element?(view, "#dep-form-new #deployment-credential option[value=''][selected]")
+
+    assert has_element?(
+             view,
+             "#deployment-credential option[value='anthropic-default']",
+             "anthropic-default (anthropic)"
+           )
 
     created_html =
       view
@@ -779,6 +792,261 @@ defmodule WaarnWeb.AdminUITest do
 
     assert deleted_html =~ "No model deployments configured yet."
     assert Config.list_all_deployments() == []
+  end
+
+  test "keeps a missing credential selected when editing a deployment", %{conn: conn} do
+    Config.put_models([
+      %{
+        id: "legacy-dep",
+        model_name: "legacy-chat",
+        provider: :openai,
+        model: "gpt-4o-mini",
+        credential_name: "removed-key"
+      }
+    ])
+
+    {:ok, view, _html} = live(conn, "/models")
+
+    view
+    |> element("button[phx-click='edit_deployment'][phx-value-id='legacy-dep']")
+    |> render_click()
+
+    assert has_element?(
+             view,
+             "#dep-form-legacy-dep #deployment-credential option[value='removed-key'][selected]",
+             "removed-key (not found)"
+           )
+  end
+
+  test "creates and selects a credential without discarding the deployment draft", %{conn: conn} do
+    {:ok, view, _html} = live(conn, "/models")
+
+    view
+    |> form("#dep-form-new", %{
+      "model_name" => "draft-chat",
+      "provider" => "anthropic",
+      "model" => "claude-sonnet-4-20250514",
+      "weight" => "7"
+    })
+    |> render_change()
+
+    view |> element("button[phx-click='add_credential']") |> render_click()
+
+    view
+    |> form("#model-credential-form[phx-submit='save_credential']", %{
+      "name" => "draft-key",
+      "provider" => "anthropic",
+      "api_key" => "sk-draft"
+    })
+    |> render_submit()
+
+    refute has_element?(view, "#model-credential-form")
+    assert {:ok, %{api_key: "sk-draft"}} = Credentials.fetch_secrets("draft-key")
+    assert Config.list_all_deployments() == []
+
+    assert has_element?(
+             view,
+             "#deployment-credential option[value='draft-key'][selected]",
+             "draft-key (anthropic)"
+           )
+
+    view |> form("#dep-form-new") |> render_submit()
+
+    assert [
+             %{
+               model_name: "draft-chat",
+               provider: :anthropic,
+               model: "claude-sonnet-4-20250514",
+               weight: 7,
+               credential_name: "draft-key"
+             }
+           ] = Config.list_all_deployments()
+  end
+
+  test "rejects duplicate and invalid inline credentials and lets the user cancel", %{conn: conn} do
+    assert {:ok, _} =
+             Credentials.put_credential("existing-key", "openai", %{api_key: "sk-original"})
+
+    {:ok, view, _html} = live(conn, "/models")
+
+    view |> element("button[phx-click='add_credential']") |> render_click()
+
+    duplicate_html =
+      view
+      |> form("#model-credential-form", %{
+        "name" => "existing-key",
+        "provider" => "anthropic",
+        "api_key" => "sk-replacement"
+      })
+      |> render_submit()
+
+    assert duplicate_html =~ "already exists"
+    assert {:ok, %{api_key: "sk-original"}} = Credentials.fetch_secrets("existing-key")
+
+    invalid_html =
+      view
+      |> form("#model-credential-form", %{
+        "name" => "invalid-key",
+        "provider" => "vertex",
+        "credentials_file" => "/outside-secrets/#{Ecto.UUID.generate()}.json"
+      })
+      |> render_submit()
+
+    assert invalid_html =~ "configured secrets directory"
+    assert [%{name: "existing-key", provider: "openai"}] = Credentials.list_credentials()
+    refute has_element?(view, "#deployment-credential option[value='invalid-key']")
+
+    view |> element("button[phx-click='cancel_add_credential']") |> render_click()
+
+    refute has_element?(view, "#model-credential-form")
+    assert has_element?(view, "#deployment-credential option[value=''][selected]")
+    assert Config.list_all_deployments() == []
+  end
+
+  test "configures Vertex project_id/location and Bedrock region in ModelsLive", %{conn: conn} do
+    {:ok, view, _html} = live(conn, "/models")
+
+    refute has_element?(view, "#deployment-region")
+    refute has_element?(view, "#deployment-project-id")
+    refute has_element?(view, "#deployment-location")
+
+    view
+    |> form("#dep-form-new")
+    |> render_change(%{"provider" => "vertex"})
+
+    assert has_element?(view, "#deployment-project-id")
+    assert has_element?(view, "#deployment-location")
+    refute has_element?(view, "#deployment-region")
+
+    view
+    |> form("#dep-form-new", %{
+      "model_name" => "gemini-wif",
+      "provider" => "vertex",
+      "model" => "gemini-2.5-flash",
+      "project_id" => "prod-gcp-proj",
+      "location" => "europe-west4"
+    })
+    |> render_submit()
+
+    [vertex_dep] = Config.list_all_deployments()
+    assert vertex_dep.provider == :vertex
+    assert vertex_dep.project_id == "prod-gcp-proj"
+    assert vertex_dep.location == "europe-west4"
+
+    view
+    |> form("#dep-form-new")
+    |> render_change(%{"provider" => "bedrock"})
+
+    assert has_element?(view, "#deployment-region")
+    refute has_element?(view, "#deployment-project-id")
+
+    view
+    |> form("#dep-form-new", %{
+      "model_name" => "bedrock-iam",
+      "provider" => "bedrock",
+      "model" => "anthropic.claude-3-5-sonnet-20241022-v2:0",
+      "region" => "us-west-2"
+    })
+    |> render_submit()
+
+    bedrock_dep = Enum.find(Config.list_all_deployments(), &(&1.model_name == "bedrock-iam"))
+    assert bedrock_dep.provider == :bedrock
+    assert bedrock_dep.region == "us-west-2"
+
+    view
+    |> element("button[phx-click='edit_deployment'][phx-value-id='#{vertex_dep.id}']")
+    |> render_click()
+
+    assert has_element?(view, "#deployment-project-id[value='prod-gcp-proj']")
+    assert has_element?(view, "#deployment-location[value='europe-west4']")
+    refute has_element?(view, "#deployment-ambient-identity")
+    assert has_element?(view, "#deployment-credential")
+    assert has_element?(view, "#deployment-api-base")
+  end
+
+  test "toggles ambient cloud identity fields only when WAARN_AWS_IAM_AUTH / WAARN_GCP_WIF_AUTH are enabled",
+       %{conn: conn} do
+    orig_aws = Application.get_env(:waarn, :aws_iam_auth, false)
+    orig_gcp = Application.get_env(:waarn, :gcp_wif_auth, false)
+
+    on_exit(fn ->
+      Application.put_env(:waarn, :aws_iam_auth, orig_aws)
+      Application.put_env(:waarn, :gcp_wif_auth, orig_gcp)
+    end)
+
+    Application.put_env(:waarn, :aws_iam_auth, true)
+    Application.put_env(:waarn, :gcp_wif_auth, true)
+
+    assert {:ok, _} =
+             Credentials.put_credential("bedrock-static", "bedrock", %{
+               aws_access_key_id: "AKIASTATIC",
+               aws_secret_access_key: "secret"
+             })
+
+    {:ok, view, _html} = live(conn, "/models")
+
+    refute has_element?(view, "#deployment-ambient-identity")
+    assert has_element?(view, "#deployment-credential")
+    assert has_element?(view, "#deployment-api-base")
+
+    view
+    |> form("#dep-form-new")
+    |> render_change(%{"provider" => "bedrock"})
+
+    assert has_element?(view, "#deployment-ambient-identity")
+    assert has_element?(view, "#deployment-credential")
+    assert has_element?(view, "#deployment-api-base")
+
+    view
+    |> form("#dep-form-new")
+    |> render_change(%{"provider" => "bedrock", "use_ambient_identity" => "true"})
+
+    refute has_element?(view, "#deployment-credential")
+    refute has_element?(view, "#deployment-api-base")
+    assert has_element?(view, "#deployment-region")
+
+    view
+    |> form("#dep-form-new", %{
+      "model_name" => "bedrock-imds",
+      "provider" => "bedrock",
+      "model" => "anthropic.claude-3-5-sonnet-20241022-v2:0",
+      "region" => "us-east-1",
+      "use_ambient_identity" => true
+    })
+    |> render_submit()
+
+    [dep] = Config.list_all_deployments()
+    assert dep.credential_name == nil
+    assert dep.api_base == nil
+
+    view
+    |> element("button[phx-click='edit_deployment'][phx-value-id='#{dep.id}']")
+    |> render_click()
+
+    assert has_element?(view, "#deployment-ambient-identity[checked]")
+    refute has_element?(view, "#deployment-credential")
+    refute has_element?(view, "#deployment-api-base")
+
+    view
+    |> element("button[phx-click='cancel_edit_deployment']")
+    |> render_click()
+
+    view
+    |> form("#dep-form-new")
+    |> render_change(%{"provider" => "vertex", "use_ambient_identity" => "true"})
+
+    assert has_element?(view, "#deployment-project-id")
+    assert has_element?(view, "#deployment-location")
+    refute has_element?(view, "#deployment-credential")
+    refute has_element?(view, "#deployment-api-base")
+
+    view
+    |> form("#dep-form-new")
+    |> render_change(%{"provider" => "openai"})
+
+    refute has_element?(view, "#deployment-ambient-identity")
+    assert has_element?(view, "#deployment-credential")
+    assert has_element?(view, "#deployment-api-base")
   end
 
   test "creates, updates without wiping untouched secrets, and deletes credentials in SettingsLive",

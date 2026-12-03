@@ -7,7 +7,8 @@ defmodule Waarn.Provider.Bedrock do
       url =
         bedrock_url(
           deployment,
-          "/model/#{URI.encode(deployment.model, &URI.char_unreserved?/1)}/converse"
+          "/model/#{URI.encode(deployment.model, &URI.char_unreserved?/1)}/converse",
+          creds.region
         )
 
       body = translate_converse_request(params)
@@ -66,7 +67,8 @@ defmodule Waarn.Provider.Bedrock do
       url =
         bedrock_url(
           deployment,
-          "/model/#{URI.encode(deployment.model, &URI.char_unreserved?/1)}/invoke"
+          "/model/#{URI.encode(deployment.model, &URI.char_unreserved?/1)}/invoke",
+          creds.region
         )
 
       input_text = normalize_embedding_input(params["input"])
@@ -322,37 +324,109 @@ defmodule Waarn.Provider.Bedrock do
   defp maybe_session_header(token), do: [{"x-amz-security-token", token}]
 
   defp aws_credentials(deployment) do
-    access_key = deployment[:aws_access_key_id] || System.get_env("AWS_ACCESS_KEY_ID")
-    secret_key = deployment[:aws_secret_access_key] || System.get_env("AWS_SECRET_ACCESS_KEY")
-    session_token = deployment[:aws_session_token] || System.get_env("AWS_SESSION_TOKEN")
-    region = deployment[:region] || System.get_env("AWS_REGION") || "us-east-1"
+    dep_access_key = blank_to_nil(deployment[:aws_access_key_id])
+    dep_secret_key = blank_to_nil(deployment[:aws_secret_access_key])
+    dep_session_token = blank_to_nil(deployment[:aws_session_token])
 
     cond do
-      is_nil(access_key) or access_key == "" ->
-        {:error, {:config_error, "missing aws_access_key_id for bedrock deployment"}}
-
-      is_nil(secret_key) or secret_key == "" ->
-        {:error, {:config_error, "missing aws_secret_access_key for bedrock deployment"}}
-
-      true ->
+      dep_access_key && dep_secret_key ->
         {:ok,
          %{
-           access_key_id: access_key,
-           secret_access_key: secret_key,
-           session_token: session_token,
-           region: region
+           access_key_id: dep_access_key,
+           secret_access_key: dep_secret_key,
+           session_token: dep_session_token,
+           region: resolve_region(deployment, nil)
          }}
+
+      dep_access_key ->
+        {:error, {:config_error, "missing aws_secret_access_key for bedrock deployment"}}
+
+      dep_secret_key ->
+        {:error, {:config_error, "missing aws_access_key_id for bedrock deployment"}}
+
+      true ->
+        env_or_ambient_credentials(deployment)
     end
   end
 
-  defp bedrock_url(deployment, path) do
-    case deployment[:api_base] do
-      nil ->
-        region = deployment[:region] || "us-east-1"
-        "https://bedrock-runtime.#{region}.amazonaws.com" <> path
+  defp env_or_ambient_credentials(deployment) do
+    env_access_key = blank_to_nil(System.get_env("AWS_ACCESS_KEY_ID"))
+    env_secret_key = blank_to_nil(System.get_env("AWS_SECRET_ACCESS_KEY"))
+    env_session_token = blank_to_nil(System.get_env("AWS_SESSION_TOKEN"))
 
-      "" ->
-        region = deployment[:region] || "us-east-1"
+    cond do
+      env_access_key && env_secret_key ->
+        {:ok,
+         %{
+           access_key_id: env_access_key,
+           secret_access_key: env_secret_key,
+           session_token: env_session_token,
+           region: resolve_region(deployment, nil)
+         }}
+
+      env_access_key ->
+        {:error, {:config_error, "missing aws_secret_access_key for bedrock deployment"}}
+
+      env_secret_key ->
+        {:error, {:config_error, "missing aws_access_key_id for bedrock deployment"}}
+
+      true ->
+        ambient_aws_credentials(deployment)
+    end
+  end
+
+  defp ambient_aws_credentials(deployment) do
+    if aws_iam_auth_enabled?() do
+      case fetch_ambient_credentials() do
+        %{access_key_id: access_key, secret_access_key: secret_key} = creds
+        when is_binary(access_key) and access_key != "" and is_binary(secret_key) and
+               secret_key != "" ->
+          {:ok,
+           %{
+             access_key_id: access_key,
+             secret_access_key: secret_key,
+             session_token: blank_to_nil(Map.get(creds, :token)),
+             region: resolve_region(deployment, Map.get(creds, :region))
+           }}
+
+        _ ->
+          {:error, {:config_error, "missing aws credentials for bedrock deployment"}}
+      end
+    else
+      {:error,
+       {:config_error,
+        "missing aws credentials for bedrock deployment (configure a credential or set WAARN_AWS_IAM_AUTH=true)"}}
+    end
+  end
+
+  defp aws_iam_auth_enabled? do
+    Application.get_env(:waarn, :aws_iam_auth, false) == true
+  end
+
+  defp fetch_ambient_credentials do
+    Waarn.CloudAuth.AwsCredentials.get_credentials()
+  end
+
+  defp resolve_region(deployment, cred_region) do
+    blank_to_nil(deployment[:region]) ||
+      blank_to_nil(System.get_env("AWS_REGION")) ||
+      blank_to_nil(System.get_env("AWS_DEFAULT_REGION")) ||
+      blank_to_nil(cred_region) ||
+      "us-east-1"
+  end
+
+  defp blank_to_nil(val) when is_binary(val) do
+    case String.trim(val) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp blank_to_nil(_), do: nil
+
+  defp bedrock_url(deployment, path, region) do
+    case blank_to_nil(deployment[:api_base]) do
+      nil ->
         "https://bedrock-runtime.#{region}.amazonaws.com" <> path
 
       custom ->

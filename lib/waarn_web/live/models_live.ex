@@ -6,6 +6,8 @@ defmodule WaarnWeb.ModelsLive do
   alias Waarn.{Config, Credentials}
   alias Waarn.Router.DeploymentTracker
 
+  @providers ~w(openai anthropic vertex bedrock openrouter)
+
   @impl true
   def mount(_params, _session, socket) do
     {:ok,
@@ -13,6 +15,8 @@ defmodule WaarnWeb.ModelsLive do
      |> assign(
        active_tab: :models,
        editing_deployment: nil,
+       adding_credential: false,
+       deployment_form: deployment_form(nil),
        notice: nil,
        playground_output: nil,
        playground_meta: nil,
@@ -22,27 +26,117 @@ defmodule WaarnWeb.ModelsLive do
   end
 
   @impl true
+  def handle_event("add_credential", _params, socket) do
+    {:noreply, assign(socket, adding_credential: true, notice: nil)}
+  end
+
+  def handle_event("cancel_add_credential", _params, socket) do
+    {:noreply, assign(socket, adding_credential: false, notice: nil)}
+  end
+
+  def handle_event("save_credential", %{"name" => name, "provider" => provider} = params, socket) do
+    name = String.trim(name)
+
+    result =
+      cond do
+        name == "" -> {:error, :blank_name}
+        provider not in @providers -> {:error, :unsupported_provider}
+        match?({:ok, _}, Credentials.get_credential(name)) -> {:error, :already_exists}
+        true -> Credentials.put_credential(name, provider, params)
+      end
+
+    case result do
+      {:ok, _} ->
+        {:noreply,
+         socket
+         |> assign(
+           adding_credential: false,
+           deployment_form: Map.put(socket.assigns.deployment_form, "credential_name", name),
+           notice: "Credential #{name} saved"
+         )
+         |> reload()}
+
+      {:error, reason} ->
+        {:noreply, assign(socket, notice: format_credential_error(reason))}
+    end
+  end
+
+  def handle_event("change_deployment", params, socket) do
+    draft = socket.assigns.deployment_form
+    updated = Map.merge(draft, Map.take(params, Map.keys(draft)))
+
+    updated =
+      if ambient_identity_enabled?(updated["provider"]) do
+        updated
+      else
+        Map.put(updated, "use_ambient_identity", "false")
+      end
+
+    adding_credential =
+      if ambient_identity?(updated), do: false, else: socket.assigns.adding_credential
+
+    {:noreply, assign(socket, deployment_form: updated, adding_credential: adding_credential)}
+  end
+
   def handle_event("save_deployment", params, socket) do
     model_name = String.trim(params["model_name"] || "")
     model = String.trim(params["model"] || "")
 
-    if model_name != "" and model != "" do
-      attrs = Map.put(params, "id", params["record_id"])
+    updated_draft =
+      Map.merge(
+        socket.assigns.deployment_form,
+        Map.take(params, Map.keys(socket.assigns.deployment_form))
+      )
 
-      case Config.upsert_deployment(attrs) do
-        {:ok, dep} ->
-          action = if socket.assigns.editing_deployment, do: "updated", else: "created"
+    ambient? = ambient_identity?(updated_draft)
 
-          {:noreply,
-           socket
-           |> assign(editing_deployment: nil, notice: "Deployment #{dep.model_name} #{action}")
-           |> reload()}
-
-        {:error, reason} ->
-          {:noreply, assign(socket, notice: format_deployment_error(reason))}
+    params =
+      if ambient? do
+        params
+        |> Map.put("credential_name", "")
+        |> Map.put("api_base", "")
+      else
+        params
       end
-    else
-      {:noreply, assign(socket, notice: "Model alias and upstream model are required")}
+
+    socket = assign(socket, deployment_form: updated_draft)
+
+    cond do
+      model_name == "" or model == "" ->
+        {:noreply, assign(socket, notice: "Model alias and upstream model are required")}
+
+      not ambient? and
+          not valid_credential?(params["credential_name"], socket.assigns.editing_deployment) ->
+        previous = socket.assigns.editing_deployment
+
+        draft =
+          Map.put(
+            socket.assigns.deployment_form,
+            "credential_name",
+            previous && previous[:credential_name]
+          )
+
+        {:noreply,
+         socket
+         |> assign(deployment_form: draft, notice: "Select an existing credential")
+         |> reload()}
+
+      true ->
+        attrs = Map.put(params, "id", params["record_id"])
+
+        case Config.upsert_deployment(attrs) do
+          {:ok, dep} ->
+            action = if socket.assigns.editing_deployment, do: "updated", else: "created"
+
+            {:noreply,
+             socket
+             |> reset_deployment_form()
+             |> assign(notice: "Deployment #{dep.model_name} #{action}")
+             |> reload()}
+
+          {:error, reason} ->
+            {:noreply, assign(socket, notice: format_deployment_error(reason))}
+        end
     end
   end
 
@@ -50,32 +144,35 @@ defmodule WaarnWeb.ModelsLive do
   def handle_event("edit_deployment", %{"id" => id}, socket) do
     case Config.get_deployment(id) do
       {:ok, dep} ->
-        {:noreply, assign(socket, editing_deployment: dep, notice: nil)}
+        {:noreply,
+         assign(socket,
+           editing_deployment: dep,
+           adding_credential: false,
+           deployment_form: deployment_form(dep),
+           notice: nil
+         )}
 
       {:error, :not_found} ->
         {:noreply,
-         socket |> assign(editing_deployment: nil, notice: "Deployment not found") |> reload()}
+         socket |> reset_deployment_form() |> assign(notice: "Deployment not found") |> reload()}
     end
   end
 
   @impl true
   def handle_event("cancel_edit_deployment", _params, socket) do
-    {:noreply, assign(socket, editing_deployment: nil)}
+    {:noreply, reset_deployment_form(socket)}
   end
 
   @impl true
   def handle_event("delete_deployment", %{"id" => id}, socket) do
     _ = Config.delete_deployment(id)
 
-    editing =
+    socket =
       if socket.assigns.editing_deployment && socket.assigns.editing_deployment.id == id,
-        do: nil,
-        else: socket.assigns.editing_deployment
+        do: reset_deployment_form(socket),
+        else: socket
 
-    {:noreply,
-     socket
-     |> assign(editing_deployment: editing, notice: "Deployment deleted")
-     |> reload()}
+    {:noreply, socket |> assign(notice: "Deployment deleted") |> reload()}
   end
 
   @impl true
@@ -138,6 +235,8 @@ defmodule WaarnWeb.ModelsLive do
 
   @impl true
   def render(assigns) do
+    assigns = assign(assigns, :providers, @providers)
+
     ~H"""
     <div class="page">
       <div class="page-header">
@@ -158,27 +257,47 @@ defmodule WaarnWeb.ModelsLive do
         <form
           id={if @editing_deployment, do: "dep-form-#{@editing_deployment.id}", else: "dep-form-new"}
           phx-submit="save_deployment"
+          phx-change="change_deployment"
         >
           <%= if @editing_deployment do %>
             <input type="hidden" name="record_id" value={@editing_deployment.id} />
           <% end %>
+          <div :if={ambient_identity_enabled?(@deployment_form["provider"])} class="identity-toggle">
+            <input type="hidden" name="use_ambient_identity" value="false" />
+            <label for="deployment-ambient-identity" class="checkbox-label">
+              <input
+                id="deployment-ambient-identity"
+                type="checkbox"
+                name="use_ambient_identity"
+                value="true"
+                checked={ambient_identity?(@deployment_form)}
+              />
+              <span>
+                <%= if @deployment_form["provider"] == "bedrock" do %>
+                  Use AWS IAM role (IRSA / EKS Pod Identity / EC2 IMDS)
+                <% else %>
+                  Use GCP Workload Identity / ADC (GKE WIF / Metadata)
+                <% end %>
+              </span>
+            </label>
+          </div>
           <div class="form-grid">
             <div>
               <label>Model Alias</label>
               <input
                 name="model_name"
                 required
-                value={@editing_deployment && @editing_deployment.model_name}
+                value={@deployment_form["model_name"]}
                 placeholder="gpt-4o-mini"
               />
             </div>
             <div>
               <label>Provider</label>
               <select name="provider">
-                <%= for provider <- ["openai", "anthropic", "vertex", "bedrock", "openrouter"] do %>
+                <%= for provider <- @providers do %>
                   <option
                     value={provider}
-                    selected={@editing_deployment && to_string(@editing_deployment.provider) == provider}
+                    selected={@deployment_form["provider"] == provider}
                   >
                     <%= provider %>
                   </option>
@@ -190,29 +309,37 @@ defmodule WaarnWeb.ModelsLive do
               <input
                 name="model"
                 required
-                value={@editing_deployment && @editing_deployment.model}
+                value={@deployment_form["model"]}
                 placeholder="gpt-4o-mini"
               />
             </div>
-            <div>
-              <label>Credential Name</label>
-              <input
-                name="credential_name"
-                list="credential-names"
-                value={@editing_deployment && Map.get(@editing_deployment, :credential_name)}
-                placeholder="openai-default"
-              />
-              <datalist id="credential-names">
-                <%= for cred <- @credentials do %>
-                  <option value={cred.name} />
-                <% end %>
-              </datalist>
+            <div :if={not ambient_identity?(@deployment_form)}>
+              <div class="credential-field-header">
+                <label for="deployment-credential">Credential Name</label>
+                <button :if={not @adding_credential} type="button" phx-click="add_credential" class="btn-link credential-add">
+                  Add Credential
+                </button>
+              </div>
+              <select id="deployment-credential" name="credential_name">
+                <option value="" selected={@deployment_form["credential_name"] in [nil, ""]}>Use provider default</option>
+                <option
+                  :if={@deployment_form["credential_name"] not in [nil, ""] and not Enum.any?(@credentials, &(&1.name == @deployment_form["credential_name"]))}
+                  value={@deployment_form["credential_name"]}
+                  selected
+                >
+                  {@deployment_form["credential_name"]} (not found)
+                </option>
+                <option :for={cred <- @credentials} value={cred.name} selected={cred.name == @deployment_form["credential_name"]}>
+                  {cred.name} ({cred.provider})
+                </option>
+              </select>
             </div>
-            <div>
-              <label>API Base</label>
+            <div :if={not ambient_identity?(@deployment_form)}>
+              <label for="deployment-api-base">API Base</label>
               <input
+                id="deployment-api-base"
                 name="api_base"
-                value={@editing_deployment && Map.get(@editing_deployment, :api_base)}
+                value={@deployment_form["api_base"]}
                 placeholder="https://api.openai.com/v1"
               />
             </div>
@@ -221,7 +348,7 @@ defmodule WaarnWeb.ModelsLive do
               <input
                 name="priority"
                 type="number"
-                value={(@editing_deployment && @editing_deployment.priority) || 0}
+                value={@deployment_form["priority"]}
               />
             </div>
             <div>
@@ -229,15 +356,34 @@ defmodule WaarnWeb.ModelsLive do
               <input
                 name="weight"
                 type="number"
-                value={(@editing_deployment && @editing_deployment.weight) || 1}
+                value={@deployment_form["weight"]}
               />
             </div>
-            <div>
-              <label>Region / Project ID</label>
+            <div :if={@deployment_form["provider"] == "bedrock"}>
+              <label for="deployment-region">AWS Region</label>
               <input
+                id="deployment-region"
                 name="region"
-                value={@editing_deployment && Map.get(@editing_deployment, :region)}
+                value={@deployment_form["region"]}
                 placeholder="us-east-1"
+              />
+            </div>
+            <div :if={@deployment_form["provider"] == "vertex"}>
+              <label for="deployment-project-id">GCP Project ID</label>
+              <input
+                id="deployment-project-id"
+                name="project_id"
+                value={@deployment_form["project_id"]}
+                placeholder="my-gcp-project"
+              />
+            </div>
+            <div :if={@deployment_form["provider"] == "vertex"}>
+              <label for="deployment-location">Vertex Location</label>
+              <input
+                id="deployment-location"
+                name="location"
+                value={@deployment_form["location"]}
+                placeholder="us-central1"
               />
             </div>
           </div>
@@ -250,6 +396,45 @@ defmodule WaarnWeb.ModelsLive do
             <% end %>
           </div>
         </form>
+        <div :if={@adding_credential} class="credential-panel">
+          <h3>New Provider Credential</h3>
+          <form id="model-credential-form" phx-submit="save_credential">
+            <div class="form-grid">
+              <div>
+                <label for="new-credential-name">Name</label>
+                <input id="new-credential-name" name="name" required />
+              </div>
+              <div>
+                <label for="new-credential-provider">Provider</label>
+                <select id="new-credential-provider" name="provider">
+                  <option :for={provider <- @providers} value={provider} selected={provider == @deployment_form["provider"]}>
+                    {provider}
+                  </option>
+                </select>
+              </div>
+              <div>
+                <label for="new-credential-api-key">API Key</label>
+                <input id="new-credential-api-key" type="password" name="api_key" />
+              </div>
+              <div>
+                <label for="new-credential-aws-id">AWS Access Key ID</label>
+                <input id="new-credential-aws-id" name="aws_access_key_id" />
+              </div>
+              <div>
+                <label for="new-credential-aws-secret">AWS Secret Access Key</label>
+                <input id="new-credential-aws-secret" type="password" name="aws_secret_access_key" />
+              </div>
+              <div>
+                <label for="new-credential-gcp-path">GCP Credentials Path</label>
+                <input id="new-credential-gcp-path" name="credentials_file" />
+              </div>
+            </div>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">Save Credential</button>
+              <button type="button" phx-click="cancel_add_credential" class="btn">Cancel</button>
+            </div>
+          </form>
+        </div>
       </section>
 
       <section class="card">
@@ -401,6 +586,64 @@ defmodule WaarnWeb.ModelsLive do
       router_settings: Config.router_settings()
     )
   end
+
+  defp valid_credential?(name, deployment) do
+    name in [nil, ""] or
+      (not is_nil(deployment) and deployment[:credential_name] == name) or
+      (is_binary(name) and match?({:ok, _}, Credentials.get_credential(name)))
+  end
+
+  defp reset_deployment_form(socket) do
+    assign(socket,
+      editing_deployment: nil,
+      adding_credential: false,
+      deployment_form: deployment_form(nil)
+    )
+  end
+
+  defp deployment_form(deployment) do
+    deployment = deployment || %{}
+    provider = to_string(deployment[:provider] || :openai)
+
+    ambient? =
+      deployment != %{} and ambient_identity_enabled?(provider) and
+        deployment[:credential_name] in [nil, ""] and deployment[:api_base] in [nil, ""]
+
+    %{
+      "model_name" => deployment[:model_name],
+      "provider" => provider,
+      "model" => deployment[:model],
+      "credential_name" => deployment[:credential_name],
+      "api_base" => deployment[:api_base],
+      "priority" => deployment[:priority] || 0,
+      "weight" => deployment[:weight] || 1,
+      "region" => deployment[:region],
+      "project_id" => deployment[:project_id],
+      "location" => deployment[:location],
+      "use_ambient_identity" => if(ambient?, do: "true", else: "false")
+    }
+  end
+
+  defp ambient_identity?(form) do
+    ambient_identity_enabled?(form["provider"]) and form["use_ambient_identity"] == "true"
+  end
+
+  defp ambient_identity_enabled?("bedrock"),
+    do: Application.get_env(:waarn, :aws_iam_auth, false) == true
+
+  defp ambient_identity_enabled?("vertex"),
+    do: Application.get_env(:waarn, :gcp_wif_auth, false) == true
+
+  defp ambient_identity_enabled?(_), do: false
+
+  defp format_credential_error(:blank_name), do: "Credential name is required"
+  defp format_credential_error(:already_exists), do: "A credential with that name already exists"
+  defp format_credential_error(:unsupported_provider), do: "Unsupported provider"
+
+  defp format_credential_error(:invalid_credentials_path),
+    do: "GCP credentials path must reside within the configured secrets directory"
+
+  defp format_credential_error(_), do: "Unable to save credential"
 
   defp format_deployment_error(:unsupported_provider), do: "Unsupported provider"
   defp format_deployment_error(:insecure_upstream_scheme), do: "API base must use https://"

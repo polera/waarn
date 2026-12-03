@@ -12,7 +12,10 @@
       "models": {
         "openrouter-auto": { "name": "OpenRouter Auto (via waarn)" },
         "auto": { "name": "waarn Auto Router" },
-        "gemini-4-hydrogen": { "name": "Gemini 4 Neon" }
+        "gemini-4-hydrogen": { "name": "Gemini 4 Hydrogen" },
+        "gemini-4-neon": { "name": "Gemini 4 Neon" },
+        "claude-sonnet-5-5": { "name": "Claude Sonnet 5.5"},
+        "ergo-1.0": { "name": "Amazon Ergo 1.0"}
       },
     },
   },

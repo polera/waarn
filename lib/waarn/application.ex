@@ -15,6 +15,7 @@ defmodule Waarn.Application do
         Waarn.Router.DeploymentTracker,
         Waarn.Auth,
         Waarn.Credentials,
+        Waarn.CloudAuth.GcpTokenCache,
         Waarn.RateLimit,
         Waarn.Cache,
         Waarn.SpendLogger,
@@ -22,6 +23,7 @@ defmodule Waarn.Application do
       ] ++
         repo_children() ++
         [Waarn.Config, Waarn.Cluster] ++
+        aws_iam_children() ++
         key_sync_children() ++
         cluster_children() ++
         valkey_children() ++
@@ -32,6 +34,14 @@ defmodule Waarn.Application do
 
     opts = [strategy: :one_for_one, name: Waarn.Supervisor]
     Supervisor.start_link(children, opts)
+  end
+
+  defp aws_iam_children do
+    if Application.get_env(:waarn, :aws_iam_auth, false) do
+      [Waarn.CloudAuth.AwsCredentials]
+    else
+      []
+    end
   end
 
   defp key_sync_children do
