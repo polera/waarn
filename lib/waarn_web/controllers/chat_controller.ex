@@ -61,11 +61,11 @@ defmodule WaarnWeb.ChatController do
   def create(conn, params) do
     opts = WaarnWeb.ProxyRequest.opts(conn) ++ cache_opts(conn)
 
-    case Waarn.Router.chat_completion(params, opts) do
-      {:ok, response} ->
+    case Waarn.Router.chat_completion_with_meta(params, opts) do
+      {:ok, response, meta} ->
         conn
-        |> maybe_put_cache_header(Waarn.Router.last_cache_status())
-        |> maybe_put_classifier_headers(Waarn.Router.last_classifier_meta())
+        |> maybe_put_cache_header(meta.cache_status)
+        |> maybe_put_classifier_headers(meta.classifier_meta)
         |> json(response)
 
       {:error, reason} ->

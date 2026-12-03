@@ -10,7 +10,7 @@ defmodule Waarn.Provider.Anthropic do
     url = endpoint_url(deployment, "/v1/messages")
     body = translate_chat_request(params, deployment.model) |> Map.put("stream", false)
 
-    case Req.post(url, req_options(deployment, json: body)) do
+    case Waarn.Security.pinned_post(url, req_options(deployment, json: body)) do
       {:ok, %Req.Response{status: status, body: resp_body}} when status in 200..299 ->
         {:ok, translate_chat_response(resp_body, deployment.model_name)}
 
@@ -77,7 +77,7 @@ defmodule Waarn.Provider.Anthropic do
       end
     end
 
-    case Req.post(url, req_options(deployment, json: body, into: into_fun)) do
+    case Waarn.Security.pinned_post(url, req_options(deployment, json: body, into: into_fun)) do
       {:ok, %Req.Response{status: status} = resp} when status in 200..299 ->
         final_acc = Req.Response.get_private(resp, :stream_acc, acc)
 
@@ -467,7 +467,8 @@ defmodule Waarn.Provider.Anthropic do
       finch: [name: Waarn.Finch],
       headers: headers,
       receive_timeout: 120_000,
-      retry: false
+      retry: false,
+      redirect: false
     ] ++ extra
   end
 

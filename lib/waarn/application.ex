@@ -11,18 +11,21 @@ defmodule Waarn.Application do
       [
         {Finch, name: Waarn.Finch},
         {Phoenix.PubSub, name: Waarn.PubSub},
-        Waarn.Telemetry,
-        Waarn.Router.DeploymentTracker,
-        Waarn.Auth,
-        Waarn.Credentials,
-        Waarn.CloudAuth.GcpTokenCache,
-        Waarn.RateLimit,
-        Waarn.Cache,
-        Waarn.SpendLogger,
-        Waarn.Budget
+        Waarn.Telemetry
       ] ++
         repo_children() ++
-        [Waarn.Config, Waarn.Cluster] ++
+        [
+          Waarn.Router.DeploymentTracker,
+          Waarn.Auth,
+          Waarn.Credentials,
+          Waarn.CloudAuth.GcpTokenCache,
+          Waarn.RateLimit,
+          Waarn.Cache,
+          Waarn.SpendLogger,
+          Waarn.Budget,
+          Waarn.Config,
+          Waarn.Cluster
+        ] ++
         aws_iam_children() ++
         key_sync_children() ++
         cluster_children() ++
@@ -67,7 +70,9 @@ defmodule Waarn.Application do
         opts =
           if Application.get_env(:waarn, :valkey_ssl, false) or
                String.starts_with?(url, "rediss://") do
-            Keyword.put(opts, :ssl, true)
+            opts
+            |> Keyword.put(:ssl, true)
+            |> Keyword.put(:socket_options, valkey_ssl_socket_options())
           else
             opts
           end
@@ -77,6 +82,21 @@ defmodule Waarn.Application do
       _ ->
         []
     end
+  end
+
+  defp valkey_ssl_socket_options do
+    ca_opts =
+      case Application.get_env(:waarn, :valkey_ca_cert_file) do
+        path when is_binary(path) and path != "" -> [cacertfile: path]
+        _ -> [cacerts: :public_key.cacerts_get()]
+      end
+
+    [
+      verify: :verify_peer,
+      customize_hostname_check: [
+        match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+      ]
+    ] ++ ca_opts
   end
 
   defp repo_children do
@@ -92,10 +112,10 @@ defmodule Waarn.Application do
 
   def initialize_repo do
     with :ok <- check_repo_schema() do
-      Waarn.Auth.hydrate_from_repo()
-      Waarn.Credentials.hydrate_from_repo()
-      Waarn.Budget.hydrate_from_repo()
-      Waarn.SpendLogger.hydrate_from_repo()
+      if Process.whereis(Waarn.Auth), do: Waarn.Auth.hydrate_from_repo()
+      if Process.whereis(Waarn.Credentials), do: Waarn.Credentials.hydrate_from_repo()
+      if Process.whereis(Waarn.Budget), do: Waarn.Budget.hydrate_from_repo()
+      if Process.whereis(Waarn.SpendLogger), do: Waarn.SpendLogger.hydrate_from_repo()
       :ignore
     end
   end
@@ -132,6 +152,7 @@ defmodule Waarn.Application do
   @impl true
   def config_change(changed, _new, removed) do
     WaarnWeb.Endpoint.config_change(changed, removed)
+    WaarnWeb.OpsEndpoint.config_change(changed, removed)
     :ok
   end
 end

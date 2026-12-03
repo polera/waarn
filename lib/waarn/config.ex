@@ -80,13 +80,92 @@ defmodule Waarn.Config do
     :persistent_term.put(@guardrails_key, guardrails)
     :persistent_term.put(@classifier_key, classifier_settings)
 
-    case hydrate_from_repo() do
+    case do_hydrate_from_repo() do
       :ok -> {:ok, %{}}
       {:error, reason} -> {:stop, reason}
     end
   end
 
+  @impl true
+  def handle_call({:put_models, model_list}, _from, state) do
+    {:reply, do_put_models(model_list), state}
+  end
+
+  def handle_call({:apply_remote_models, models}, _from, state) do
+    {:reply, do_apply_remote_models(models), state}
+  end
+
+  def handle_call({:upsert_deployment, params}, _from, state) do
+    {:reply, do_upsert_deployment(params), state}
+  end
+
+  def handle_call({:delete_deployment, id}, _from, state) do
+    {:reply, do_delete_deployment(id), state}
+  end
+
+  def handle_call(:hydrate_from_repo, _from, state) do
+    {:reply, do_hydrate_from_repo(), state}
+  end
+
+  def handle_call({:merge_repo_deployments, rows}, _from, state) do
+    {:reply, do_merge_repo_deployments(rows), state}
+  end
+
+  def handle_call({:put_router_settings, settings}, _from, state) do
+    {:reply, do_put_router_settings(settings), state}
+  end
+
+  def handle_call({:apply_remote_router_settings, settings}, _from, state) do
+    {:reply, do_apply_remote_router_settings(settings), state}
+  end
+
+  def handle_call({:put_cache_settings, settings}, _from, state) do
+    {:reply, do_put_cache_settings(settings), state}
+  end
+
+  def handle_call({:apply_remote_cache_settings, settings}, _from, state) do
+    {:reply, do_apply_remote_cache_settings(settings), state}
+  end
+
+  def handle_call({:put_guardrails, guardrails}, _from, state) do
+    {:reply, do_put_guardrails(guardrails), state}
+  end
+
+  def handle_call({:apply_remote_guardrails, guardrails}, _from, state) do
+    {:reply, do_apply_remote_guardrails(guardrails), state}
+  end
+
+  def handle_call({:put_classifier_settings, settings}, _from, state) do
+    {:reply, do_put_classifier_settings(settings), state}
+  end
+
+  def handle_call({:apply_remote_classifier_settings, settings}, _from, state) do
+    {:reply, do_apply_remote_classifier_settings(settings), state}
+  end
+
+  def handle_call({:upsert_classifier_route, alias_name, params}, _from, state) do
+    {:reply, do_upsert_classifier_route(alias_name, params), state}
+  end
+
+  def handle_call({:delete_classifier_route, alias_name}, _from, state) do
+    {:reply, do_delete_classifier_route(alias_name), state}
+  end
+
+  defp serialize(request, fallback) do
+    case Process.whereis(__MODULE__) do
+      pid when is_pid(pid) and pid != self() ->
+        GenServer.call(pid, request, 15_000)
+
+      _ ->
+        fallback.()
+    end
+  end
+
   def put_models(model_list) when is_list(model_list) do
+    serialize({:put_models, model_list}, fn -> do_put_models(model_list) end)
+  end
+
+  defp do_put_models(model_list) do
     models =
       model_list
       |> Enum.with_index()
@@ -98,6 +177,10 @@ defmodule Waarn.Config do
   end
 
   def apply_remote_models(models) when is_map(models) do
+    serialize({:apply_remote_models, models}, fn -> do_apply_remote_models(models) end)
+  end
+
+  defp do_apply_remote_models(models) do
     :persistent_term.put(@models_key, models)
     :ok
   end
@@ -110,102 +193,148 @@ defmodule Waarn.Config do
   end
 
   def upsert_deployment(params) when is_map(params) do
+    serialize({:upsert_deployment, params}, fn -> do_upsert_deployment(params) end)
+  end
+
+  defp do_upsert_deployment(params) do
     raw_id = blank_to_nil(params["id"] || params[:id])
-    id = raw_id || Ecto.UUID.generate()
-    existing = Enum.find(list_all_deployments(), &(&1.id == id))
 
-    model_name =
-      params["model_name"] || params[:model_name] || (existing && existing.model_name) || ""
+    with {:ok, id} <- resolve_deployment_id(raw_id) do
+      existing = Enum.find(list_all_deployments(), &(&1.id == id))
 
-    raw_provider =
-      params["provider"] || params[:provider] || (existing && existing.provider) || :openai
+      model_name =
+        params["model_name"] || params[:model_name] || (existing && existing.model_name) || ""
 
-    model = params["model"] || params[:model] || (existing && existing.model) || ""
-    api_base = pick_optional(params, :api_base, existing && Map.get(existing, :api_base))
+      raw_provider =
+        params["provider"] || params[:provider] || (existing && existing.provider) || :openai
 
-    with {:ok, provider} <- parse_provider_strict(raw_provider),
-         :ok <- Security.validate_upstream_url(api_base) do
-      entry = %{
-        id: id,
-        model_name: String.trim(to_string(model_name)),
-        provider: provider,
-        model: String.trim(to_string(model)),
-        credential_name:
-          pick_optional(params, :credential_name, existing && Map.get(existing, :credential_name)),
-        api_base: api_base,
-        api_key: pick_optional(params, :api_key, existing && Map.get(existing, :api_key)),
-        project_id:
-          pick_optional(params, :project_id, existing && Map.get(existing, :project_id)),
-        location:
-          pick_optional(params, :location, existing && Map.get(existing, :location)) ||
-            "us-central1",
-        credentials_file:
-          pick_optional(
-            params,
-            :credentials_file,
-            existing && Map.get(existing, :credentials_file)
-          ),
-        access_token:
-          pick_optional(params, :access_token, existing && Map.get(existing, :access_token)),
-        region:
-          pick_optional(params, :region, existing && Map.get(existing, :region)) || "us-east-1",
-        aws_access_key_id:
-          pick_optional(
-            params,
-            :aws_access_key_id,
-            existing && Map.get(existing, :aws_access_key_id)
-          ),
-        aws_secret_access_key:
-          pick_optional(
-            params,
-            :aws_secret_access_key,
-            existing && Map.get(existing, :aws_secret_access_key)
-          ),
-        aws_session_token:
-          pick_optional(
-            params,
-            :aws_session_token,
-            existing && Map.get(existing, :aws_session_token)
-          ),
-        anthropic_version:
-          pick_optional(
-            params,
-            :anthropic_version,
-            existing && Map.get(existing, :anthropic_version)
-          ) ||
-            "2023-06-01",
-        weight:
-          max(
-            parse_int(params["weight"] || params[:weight], (existing && existing.weight) || 1),
-            1
-          ),
-        priority:
-          max(
-            parse_int(
-              params["priority"] || params[:priority],
-              (existing && existing.priority) || 0
+      model = params["model"] || params[:model] || (existing && existing.model) || ""
+      api_base = pick_optional(params, :api_base, existing && Map.get(existing, :api_base))
+
+      credentials_file =
+        pick_optional(
+          params,
+          :credentials_file,
+          existing && Map.get(existing, :credentials_file)
+        )
+
+      with {:ok, provider} <- parse_provider_strict(raw_provider),
+           :ok <- Security.validate_upstream_url(api_base),
+           :ok <- validate_optional_credentials_path(credentials_file) do
+        entry = %{
+          id: id,
+          model_name: String.trim(to_string(model_name)),
+          provider: provider,
+          model: String.trim(to_string(model)),
+          credential_name:
+            pick_optional(
+              params,
+              :credential_name,
+              existing && Map.get(existing, :credential_name)
             ),
-            0
-          ),
-        headers: (existing && Map.get(existing, :headers)) || %{}
-      }
+          api_base: api_base,
+          api_key: pick_optional(params, :api_key, existing && Map.get(existing, :api_key)),
+          project_id:
+            pick_optional(params, :project_id, existing && Map.get(existing, :project_id)),
+          location:
+            pick_optional(params, :location, existing && Map.get(existing, :location)) ||
+              "us-central1",
+          credentials_file: credentials_file,
+          access_token:
+            pick_optional(params, :access_token, existing && Map.get(existing, :access_token)),
+          region:
+            pick_optional(params, :region, existing && Map.get(existing, :region)) || "us-east-1",
+          aws_access_key_id:
+            pick_optional(
+              params,
+              :aws_access_key_id,
+              existing && Map.get(existing, :aws_access_key_id)
+            ),
+          aws_secret_access_key:
+            pick_optional(
+              params,
+              :aws_secret_access_key,
+              existing && Map.get(existing, :aws_secret_access_key)
+            ),
+          aws_session_token:
+            pick_optional(
+              params,
+              :aws_session_token,
+              existing && Map.get(existing, :aws_session_token)
+            ),
+          anthropic_version:
+            pick_optional(
+              params,
+              :anthropic_version,
+              existing && Map.get(existing, :anthropic_version)
+            ) ||
+              "2023-06-01",
+          weight:
+            max(
+              parse_int(params["weight"] || params[:weight], (existing && existing.weight) || 1),
+              1
+            ),
+          priority:
+            max(
+              parse_int(
+                params["priority"] || params[:priority],
+                (existing && existing.priority) || 0
+              ),
+              0
+            ),
+          headers: (existing && Map.get(existing, :headers)) || %{}
+        }
 
-      with :ok <- persist_deployment_upsert(entry) do
-        updated_list =
-          list_all_deployments()
-          |> Enum.reject(&(&1.id == id))
-          |> Kernel.++([entry])
+        with :ok <- persist_deployment_upsert(entry) do
+          updated_list =
+            list_all_deployments()
+            |> Enum.reject(&(&1.id == id))
+            |> Kernel.++([entry])
 
-        models = group_models(updated_list)
-        :persistent_term.put(@models_key, models)
-        Waarn.Cluster.broadcast({:models, models})
-        Audit.log("deployment.upsert", %{deployment_id: entry.id, model: entry.model_name})
-        {:ok, entry}
+          models = group_models(updated_list)
+          :persistent_term.put(@models_key, models)
+          Waarn.Cluster.broadcast({:models, models})
+          Audit.log("deployment.upsert", %{deployment_id: entry.id, model: entry.model_name})
+          {:ok, entry}
+        end
       end
     end
   end
 
+  defp resolve_deployment_id(nil), do: {:ok, Ecto.UUID.generate()}
+
+  defp resolve_deployment_id(raw_id) when is_binary(raw_id) do
+    case Ecto.UUID.cast(raw_id) do
+      {:ok, uuid} ->
+        {:ok, uuid}
+
+      :error ->
+        if Process.whereis(Waarn.Repo) == nil and
+             Enum.any?(list_all_deployments(), &(&1.id == raw_id)) do
+          {:ok, raw_id}
+        else
+          {:error, :invalid_deployment_id}
+        end
+    end
+  end
+
+  defp resolve_deployment_id(_), do: {:error, :invalid_deployment_id}
+
+  defp validate_optional_credentials_path(nil), do: :ok
+  defp validate_optional_credentials_path(""), do: :ok
+
+  defp validate_optional_credentials_path(path) do
+    case Security.validate_credentials_path(path) do
+      {:ok, _} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   def delete_deployment(id) when is_binary(id) do
+    serialize({:delete_deployment, id}, fn -> do_delete_deployment(id) end)
+  end
+
+  defp do_delete_deployment(id) do
     deployments = list_all_deployments()
 
     case Enum.find(deployments, &(&1.id == id)) do
@@ -231,10 +360,14 @@ defmodule Waarn.Config do
   end
 
   def hydrate_from_repo do
+    serialize(:hydrate_from_repo, &do_hydrate_from_repo/0)
+  end
+
+  defp do_hydrate_from_repo do
     if Process.whereis(Repo) do
       with :ok <- hydrate_routing_settings() do
         case Waarn.Queries.Deployments.list_all_deployments([]) do
-          {:ok, rows} -> merge_repo_deployments(rows)
+          {:ok, rows} -> do_merge_repo_deployments(rows)
           {:error, reason} -> Logger.error("deployments hydration failed: #{inspect(reason)}")
         end
 
@@ -250,10 +383,10 @@ defmodule Waarn.Config do
   defp hydrate_routing_settings do
     case state_snapshot(:settings) do
       {:ok, settings} ->
-        apply_remote_router_settings(settings.router)
-        apply_remote_classifier_settings(settings.classifier)
-        apply_remote_cache_settings(settings.cache)
-        apply_remote_guardrails(settings.guardrails)
+        do_apply_remote_router_settings(settings.router)
+        do_apply_remote_classifier_settings(settings.classifier)
+        do_apply_remote_cache_settings(settings.cache)
+        do_apply_remote_guardrails(settings.guardrails)
 
       {:error, _reason} ->
         Logger.error("Could not load routing settings from Postgres")
@@ -301,6 +434,10 @@ defmodule Waarn.Config do
   defp apply_settings_row(_, base), do: base
 
   def merge_repo_deployments(rows) when is_list(rows) do
+    serialize({:merge_repo_deployments, rows}, fn -> do_merge_repo_deployments(rows) end)
+  end
+
+  defp do_merge_repo_deployments(rows) do
     merged = merge_deployments(:persistent_term.get(@deployed_key).models, rows)
     :persistent_term.put(@models_key, merged)
     :ok
@@ -332,6 +469,10 @@ defmodule Waarn.Config do
   end
 
   def put_router_settings(settings) when is_map(settings) do
+    serialize({:put_router_settings, settings}, fn -> do_put_router_settings(settings) end)
+  end
+
+  defp do_put_router_settings(settings) do
     merged =
       @default_router_settings
       |> Map.merge(%{
@@ -369,7 +510,7 @@ defmodule Waarn.Config do
       })
 
     with :ok <- persist_routing_settings("router", merged) do
-      apply_remote_router_settings(merged)
+      do_apply_remote_router_settings(merged)
       Waarn.Cluster.broadcast({:router_settings, merged})
 
       Audit.log("router.settings_update", %{
@@ -382,6 +523,12 @@ defmodule Waarn.Config do
   end
 
   def apply_remote_router_settings(settings) when is_map(settings) do
+    serialize({:apply_remote_router_settings, settings}, fn ->
+      do_apply_remote_router_settings(settings)
+    end)
+  end
+
+  defp do_apply_remote_router_settings(settings) do
     merged = Map.merge(@default_router_settings, settings)
     :persistent_term.put(@router_key, merged)
     :ok
@@ -392,14 +539,24 @@ defmodule Waarn.Config do
   end
 
   def put_cache_settings(settings) when is_map(settings) do
+    serialize({:put_cache_settings, settings}, fn -> do_put_cache_settings(settings) end)
+  end
+
+  defp do_put_cache_settings(settings) do
     with :ok <- persist_routing_settings("cache", Map.merge(@default_cache_settings, settings)) do
-      apply_remote_cache_settings(settings)
+      do_apply_remote_cache_settings(settings)
       Waarn.Cluster.broadcast({:cache_settings, settings})
       :ok
     end
   end
 
   def apply_remote_cache_settings(settings) when is_map(settings) do
+    serialize({:apply_remote_cache_settings, settings}, fn ->
+      do_apply_remote_cache_settings(settings)
+    end)
+  end
+
+  defp do_apply_remote_cache_settings(settings) do
     merged = Map.merge(@default_cache_settings, settings)
     :persistent_term.put(@cache_key, merged)
     :ok
@@ -410,14 +567,24 @@ defmodule Waarn.Config do
   end
 
   def put_guardrails(guardrails) when is_list(guardrails) do
+    serialize({:put_guardrails, guardrails}, fn -> do_put_guardrails(guardrails) end)
+  end
+
+  defp do_put_guardrails(guardrails) do
     with :ok <- persist_routing_settings("guardrails", %{rules: guardrails}) do
-      apply_remote_guardrails(guardrails)
+      do_apply_remote_guardrails(guardrails)
       Waarn.Cluster.broadcast({:guardrails, guardrails})
       :ok
     end
   end
 
   def apply_remote_guardrails(guardrails) when is_list(guardrails) do
+    serialize({:apply_remote_guardrails, guardrails}, fn ->
+      do_apply_remote_guardrails(guardrails)
+    end)
+  end
+
+  defp do_apply_remote_guardrails(guardrails) do
     :persistent_term.put(@guardrails_key, guardrails)
     :ok
   end
@@ -427,11 +594,18 @@ defmodule Waarn.Config do
   end
 
   def put_classifier_settings(settings) when is_map(settings) do
+    serialize({:put_classifier_settings, settings}, fn ->
+      do_put_classifier_settings(settings)
+    end)
+  end
+
+  defp do_put_classifier_settings(settings) do
     merged = Map.merge(@default_classifier_settings, settings)
     overrides = Map.take(merged, @classifier_override_fields)
 
-    with :ok <- persist_routing_settings("classifier", overrides) do
-      apply_remote_classifier_settings(merged)
+    with :ok <- Security.validate_upstream_url(merged[:api_base]),
+         :ok <- persist_routing_settings("classifier", overrides) do
+      do_apply_remote_classifier_settings(merged)
       Waarn.Cluster.broadcast({:classifier_settings, overrides})
       :ok
     end
@@ -463,6 +637,12 @@ defmodule Waarn.Config do
   end
 
   def apply_remote_classifier_settings(settings) when is_map(settings) do
+    serialize({:apply_remote_classifier_settings, settings}, fn ->
+      do_apply_remote_classifier_settings(settings)
+    end)
+  end
+
+  defp do_apply_remote_classifier_settings(settings) do
     merged = Map.merge(@default_classifier_settings, settings)
     :persistent_term.put(@classifier_key, merged)
     :ok
@@ -473,6 +653,12 @@ defmodule Waarn.Config do
   end
 
   def upsert_classifier_route(alias_name, params) when is_binary(alias_name) and is_map(params) do
+    serialize({:upsert_classifier_route, alias_name, params}, fn ->
+      do_upsert_classifier_route(alias_name, params)
+    end)
+  end
+
+  defp do_upsert_classifier_route(alias_name, params) do
     name = String.trim(alias_name)
 
     if name == "" do
@@ -520,7 +706,7 @@ defmodule Waarn.Config do
 
         updated = %{current | routes: Map.put(current.routes || %{}, name, route)}
 
-        with :ok <- put_classifier_settings(updated) do
+        with :ok <- do_put_classifier_settings(updated) do
           Audit.log("classifier.route_upsert", %{alias: name, default_model: default_model})
           {:ok, route}
         end
@@ -529,13 +715,19 @@ defmodule Waarn.Config do
   end
 
   def delete_classifier_route(alias_name) when is_binary(alias_name) do
+    serialize({:delete_classifier_route, alias_name}, fn ->
+      do_delete_classifier_route(alias_name)
+    end)
+  end
+
+  defp do_delete_classifier_route(alias_name) do
     current = classifier_settings()
     routes = current.routes || %{}
 
     if Map.has_key?(routes, alias_name) do
       updated = %{current | routes: Map.delete(routes, alias_name)}
 
-      with :ok <- put_classifier_settings(updated) do
+      with :ok <- do_put_classifier_settings(updated) do
         Audit.log("classifier.route_delete", %{alias: alias_name})
         :ok
       end
@@ -1041,7 +1233,7 @@ defmodule Waarn.Config do
           end
 
         :error ->
-          :ok
+          {:error, :invalid_deployment_id}
       end
     else
       :ok

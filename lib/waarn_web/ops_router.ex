@@ -20,15 +20,22 @@ defmodule WaarnWeb.OpsRouter do
     plug WaarnWeb.Plugs.SecurityHeadersPlug
   end
 
-  pipeline :ops_api do
+  pipeline :ops_metrics do
     plug :accepts, ["json"]
     plug WaarnWeb.Plugs.SecurityHeadersPlug
     plug WaarnWeb.Plugs.OpsAuthPlug, allow_metrics_token: true
+  end
+
+  pipeline :ops_api do
+    plug :accepts, ["json"]
+    plug WaarnWeb.Plugs.SecurityHeadersPlug
+    plug WaarnWeb.Plugs.OpsAuthPlug, allow_metrics_token: false
     plug OpenApiSpex.Plug.PutApiSpec, module: WaarnWeb.ApiSpec
   end
 
   pipeline :swagger_ui do
     plug :accepts, ["html"]
+    plug :ensure_swagger_ui_enabled
 
     plug :put_secure_browser_headers, %{
       "content-security-policy" =>
@@ -45,9 +52,14 @@ defmodule WaarnWeb.OpsRouter do
   end
 
   scope "/" do
-    pipe_through :ops_api
+    pipe_through :ops_metrics
 
     get "/metrics", WaarnWeb.OpsMetricsController, :index
+  end
+
+  scope "/" do
+    pipe_through :ops_api
+
     get "/api/openapi", OpenApiSpex.Plug.RenderSpec, []
   end
 
@@ -84,6 +96,16 @@ defmodule WaarnWeb.OpsRouter do
       live "/access/organizations/:organization_id/teams/:team_id", AccessLive, :team
       live "/access/organizations/:organization_id/usage", RollupUsageLive, :organization
       live "/access/organizations/:organization_id/teams/:team_id/usage", RollupUsageLive, :team
+    end
+  end
+
+  defp ensure_swagger_ui_enabled(conn, _opts) do
+    if Application.get_env(:waarn, :enable_swagger_ui, true) do
+      conn
+    else
+      conn
+      |> Plug.Conn.send_resp(404, "not found")
+      |> Plug.Conn.halt()
     end
   end
 end

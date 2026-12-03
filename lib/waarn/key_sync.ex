@@ -7,6 +7,7 @@ defmodule Waarn.KeySync do
 
   @poll_ms 2_000
   @max_delta 1_000
+  @retire_table_ms 5_000
 
   def enabled? do
     Application.get_env(:waarn, :start_repo, false) and
@@ -17,7 +18,9 @@ defmodule Waarn.KeySync do
 
   def ready?, do: not enabled?() or match?({:ok, _}, fresh_snapshot())
 
-  def lookup(hash) do
+  def lookup(hash), do: lookup_with_retry(hash, 1)
+
+  defp lookup_with_retry(hash, retries) do
     with {:ok, table} <- fresh_snapshot() do
       case :ets.lookup(table, hash) do
         [{^hash, record}] when is_map(record) -> {:ok, record}
@@ -27,7 +30,10 @@ defmodule Waarn.KeySync do
       _ -> {:error, :key_sync_unavailable}
     end
   rescue
-    ArgumentError -> {:error, :key_sync_unavailable}
+    ArgumentError ->
+      if retries > 0,
+        do: lookup_with_retry(hash, retries - 1),
+        else: {:error, :key_sync_unavailable}
   end
 
   def changed do
@@ -40,16 +46,21 @@ defmodule Waarn.KeySync do
     :exit, _ -> :ok
   end
 
-  def records do
+  def records, do: records_with_retry(1)
+
+  defp records_with_retry(retries) do
     case fresh_snapshot() do
       {:ok, table} -> :ets.select(table, [{{:_, :"$1"}, [{:is_map, :"$1"}], [:"$1"]}])
       :error -> []
     end
   rescue
-    ArgumentError -> []
+    ArgumentError ->
+      if retries > 0, do: records_with_retry(retries - 1), else: []
   end
 
-  def lookup_id(id) do
+  def lookup_id(id), do: lookup_id_with_retry(id, 1)
+
+  defp lookup_id_with_retry(id, retries) do
     with {:ok, table} <- fresh_snapshot(),
          [{{:id, ^id}, hash}] when is_binary(hash) <- :ets.lookup(table, {:id, id}) do
       lookup(hash)
@@ -57,7 +68,8 @@ defmodule Waarn.KeySync do
       _ -> :error
     end
   rescue
-    ArgumentError -> :error
+    ArgumentError ->
+      if retries > 0, do: lookup_id_with_retry(id, retries - 1), else: :error
   end
 
   @impl true
@@ -85,6 +97,16 @@ defmodule Waarn.KeySync do
     if KeySnapshotPeers.enabled?() and is_integer(revision) and not cached_revision?(revision) do
       records = :ets.select(table, [{{:_, :"$1"}, [{:is_map, :"$1"}], [:"$1"]}])
       cache_peer_snapshot(revision, records, nil)
+    end
+
+    {:noreply, state}
+  end
+
+  def handle_info({:delete_retired_table, retired}, state) do
+    try do
+      :ets.delete(retired)
+    rescue
+      ArgumentError -> :ok
     end
 
     {:noreply, state}
@@ -125,7 +147,11 @@ defmodule Waarn.KeySync do
                read_delta(revision, head)
 
              true ->
-               read_snapshot(head)
+               if KeySnapshotPeers.enabled?() do
+                 {:need_peer_snapshot, head}
+               else
+                 read_database_snapshot(head)
+               end
            end
          end) do
       {:ok, :unchanged} ->
@@ -143,21 +169,54 @@ defmodule Waarn.KeySync do
         schedule_peer_publication()
         {:delta, {head, table}}
 
-      {:ok, {:snapshot, head, records, peer_snapshot}} ->
-        next = :ets.new(__MODULE__, [:protected, read_concurrency: true])
-        :ets.insert(next, Enum.flat_map(records, &key_entries/1))
+      {:ok, {:need_peer_snapshot, head}} ->
+        case KeySnapshotPeers.fetch(head) do
+          {:ok, records, peer_snapshot} ->
+            install_snapshot(table, head, records, peer_snapshot, checked_at)
 
-        :ets.insert(__MODULE__, {:snapshot, next, checked_at})
-        if table, do: :ets.delete(table)
-        cache_peer_snapshot(head, records, peer_snapshot)
-        result = if peer_snapshot, do: :peer_snapshot, else: :snapshot
-        {result, {head, next}}
+          {:error, reason} ->
+            :telemetry.execute([:waarn, :key_snapshot, :fallback], %{count: 1}, %{reason: reason})
+            refresh_database_snapshot(state, checked_at)
+        end
+
+      {:ok, {:snapshot, head, records, peer_snapshot}} ->
+        install_snapshot(table, head, records, peer_snapshot, checked_at)
 
       {:error, _} ->
         refresh_failed(state)
     end
   rescue
     _ in [DBConnection.ConnectionError, Postgrex.Error] -> refresh_failed(state)
+  end
+
+  defp refresh_database_snapshot({_revision, table} = state, checked_at) do
+    case Repo.transaction(fn ->
+           Repo.query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+           %{rows: [[head]]} = Repo.query!("SELECT revision FROM key_sync_head WHERE id = 1")
+           read_database_snapshot(head)
+         end) do
+      {:ok, {:snapshot, head, records, nil}} ->
+        install_snapshot(table, head, records, nil, checked_at)
+
+      _ ->
+        refresh_failed(state)
+    end
+  rescue
+    _ in [DBConnection.ConnectionError, Postgrex.Error] -> refresh_failed(state)
+  end
+
+  defp install_snapshot(old_table, head, records, peer_snapshot, checked_at) do
+    next = :ets.new(__MODULE__, [:protected, read_concurrency: true])
+    :ets.insert(next, Enum.flat_map(records, &key_entries/1))
+
+    :ets.insert(__MODULE__, {:snapshot, next, checked_at})
+
+    if old_table,
+      do: Process.send_after(self(), {:delete_retired_table, old_table}, @retire_table_ms)
+
+    cache_peer_snapshot(head, records, peer_snapshot)
+    result = if peer_snapshot, do: :peer_snapshot, else: :snapshot
+    {result, {head, next}}
   end
 
   defp refresh_failed(state) do
@@ -171,26 +230,15 @@ defmodule Waarn.KeySync do
         if Enum.map(changes, &elem(&1, 0)) == Enum.to_list((revision + 1)..head) do
           {:delta, head, Enum.uniq_by(changes, &elem(&1, 1))}
         else
-          read_snapshot(head)
+          if KeySnapshotPeers.enabled?() do
+            {:need_peer_snapshot, head}
+          else
+            read_database_snapshot(head)
+          end
         end
 
       {:error, reason} ->
         Repo.rollback(reason)
-    end
-  end
-
-  defp read_snapshot(head) do
-    if KeySnapshotPeers.enabled?() do
-      case KeySnapshotPeers.fetch(head) do
-        {:ok, records, snapshot} ->
-          {:snapshot, head, records, snapshot}
-
-        {:error, reason} ->
-          :telemetry.execute([:waarn, :key_snapshot, :fallback], %{count: 1}, %{reason: reason})
-          read_database_snapshot(head)
-      end
-    else
-      read_database_snapshot(head)
     end
   end
 

@@ -203,12 +203,11 @@ defmodule WaarnWeb.AdminUITest do
 
     assert reset_html =~ "healthy"
 
-    pg_html =
-      view
-      |> form("form[phx-submit='run_playground']", %{"model" => "pg-model", "prompt" => "ping"})
-      |> render_submit()
+    view
+    |> form("form[phx-submit='run_playground']", %{"model" => "pg-model", "prompt" => "ping"})
+    |> render_submit()
 
-    assert pg_html =~ "playground ok"
+    assert render_async(view) =~ "playground ok"
   end
 
   test "updates cache and guardrails at runtime in SettingsLive", %{conn: conn} do

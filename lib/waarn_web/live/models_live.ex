@@ -207,30 +207,60 @@ defmodule WaarnWeb.ModelsLive do
       "messages" => [%{"role" => "user", "content" => prompt}]
     }
 
-    case Waarn.Router.chat_completion(params) do
-      {:ok, resp} ->
-        content = get_in(resp, ["choices", Access.at(0), "message", "content"]) || inspect(resp)
-        meta = Waarn.Router.last_classifier_meta()
+    socket =
+      socket
+      |> assign(playground_output: nil, playground_meta: nil, playground_error: nil)
+      |> start_async(:playground, fn ->
+        case Waarn.Router.chat_completion_with_meta(params) do
+          {:ok, resp, meta} ->
+            {:ok, resp, meta.classifier_meta}
 
-        {:noreply,
-         assign(socket,
-           playground_output: content,
-           playground_meta: meta,
-           playground_error: nil
-         )
-         |> reload()}
+          {:error, reason} ->
+            {:error, reason}
+        end
+      end)
 
-      {:error, reason} ->
-        Logger.warning("playground request failed: #{inspect(reason)}")
+    {:noreply, socket}
+  end
 
-        {:noreply,
-         assign(socket,
-           playground_output: nil,
-           playground_meta: nil,
-           playground_error: format_playground_error(reason)
-         )
-         |> reload()}
-    end
+  @impl true
+  def handle_async(:playground, {:ok, {:ok, resp, meta}}, socket) do
+    content = get_in(resp, ["choices", Access.at(0), "message", "content"]) || inspect(resp)
+
+    {:noreply,
+     socket
+     |> assign(
+       playground_output: content,
+       playground_meta: meta,
+       playground_error: nil
+     )
+     |> reload()}
+  end
+
+  def handle_async(:playground, {:ok, {:error, reason}}, socket) do
+    Logger.warning("playground request failed: #{inspect(reason)}")
+
+    {:noreply,
+     socket
+     |> assign(
+       playground_output: nil,
+       playground_meta: nil,
+       playground_error: format_playground_error(reason)
+     )
+     |> reload()}
+  end
+
+  def handle_async(:playground, {:exit, reason}, socket) do
+    Logger.warning("playground task exited: #{inspect(reason)}")
+
+    {:noreply,
+     socket
+     |> assign(
+       playground_output: nil,
+       playground_meta: nil,
+       playground_error: "Playground request failed unexpectedly."
+     )
+     |> reload()}
   end
 
   @impl true

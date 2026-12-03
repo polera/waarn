@@ -35,14 +35,34 @@ defmodule Waarn.KeySnapshotFetch do
         :error
       else
         peer = elem(peers, rem(index, tuple_size(peers)))
-        task = Task.async(fn -> request(fn -> fetch_peer.(peer, manifest, index) end) end)
+        caller = self()
+        timeout = Keyword.get(opts, :peer_timeout, 1_000)
 
-        case Task.yield(task, Keyword.get(opts, :peer_timeout, 1_000)) do
-          {:ok, response} ->
+        {pid, ref} =
+          spawn_monitor(fn ->
+            send(
+              caller,
+              {__MODULE__, self(), request(fn -> fetch_peer.(peer, manifest, index) end)}
+            )
+          end)
+
+        receive do
+          {__MODULE__, ^pid, response} ->
+            Process.demonitor(ref, [:flush])
             verified(manifest, index, response)
 
-          nil ->
-            Task.shutdown(task, :brutal_kill)
+          {:DOWN, ^ref, :process, ^pid, _reason} ->
+            :error
+        after
+          timeout ->
+            Process.exit(pid, :kill)
+
+            receive do
+              {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+            after
+              0 -> :ok
+            end
+
             :error
         end
       end

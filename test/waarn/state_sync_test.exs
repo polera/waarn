@@ -1,37 +1,56 @@
 defmodule Waarn.StateSyncTest do
   use ExUnit.Case, async: false
 
-  alias Waarn.{Repo, StateSync, Telemetry}
+  alias Waarn.StateSync
 
-  @tag skip: if(is_nil(System.get_env("WAARN_TEST_DATABASE_URL")), do: "No test database URL")
-  test "exports snapshot and unchanged refreshes and the applied revision of each domain" do
-    start_supervised!({Repo, url: System.fetch_env!("WAARN_TEST_DATABASE_URL")})
-    Ecto.Migrator.run(Repo, :up, all: true)
-
-    %{rows: heads} = Repo.query!("SELECT domain, revision FROM cluster_state_heads")
-    start_supervised!(StateSync)
+  setup do
+    prev_repo = Application.get_env(:waarn, :start_repo)
+    prev_topologies = Application.get_env(:waarn, :cluster_topologies)
+    prev_staleness = Application.get_env(:waarn, :key_sync_max_staleness_ms)
 
     on_exit(fn ->
-      for domain <- [:identities, :credentials, :deployments, :settings] do
-        :persistent_term.erase({StateSync, domain})
+      restore_env(:start_repo, prev_repo)
+      restore_env(:cluster_topologies, prev_topologies)
+      restore_env(:key_sync_max_staleness_ms, prev_staleness)
+
+      if :ets.whereis(StateSync) != :undefined do
+        :ets.delete(StateSync)
       end
+
+      :persistent_term.erase({StateSync, :settings})
     end)
 
-    assert :ok = StateSync.changed()
-    metrics = Telemetry.scrape()
-
-    for result <- ["snapshot", "unchanged"] do
-      assert metrics =~ ~s(waarn_state_sync_refresh_count{result="#{result}"})
-
-      assert metrics =~
-               ~s(waarn_state_sync_refresh_duration_milliseconds_count{result="#{result}"})
-    end
-
-    assert length(heads) == 4
-
-    for [domain, revision] <- heads do
-      assert metrics =~
-               ~r/waarn_state_sync_applied_revision\{domain="#{domain}"\} #{revision}(?:\.0)?$/m
-    end
+    :ok
   end
+
+  test "reads mutable domains from ETS and enforces freshness on get/2 and fetch/1" do
+    Application.put_env(:waarn, :start_repo, true)
+    Application.put_env(:waarn, :cluster_topologies, test: [strategy: Cluster.Strategy.Gossip])
+    Application.put_env(:waarn, :key_sync_max_staleness_ms, 5_000)
+
+    :ets.new(StateSync, [:named_table, :public, read_concurrency: true])
+    now = System.monotonic_time(:millisecond)
+
+    :ets.insert(StateSync, {:checked_at, now})
+    :ets.insert(StateSync, {{:domain, :identities}, %{users: %{"u1" => %{id: "u1"}}}})
+    :ets.insert(StateSync, {{:domain, :credentials}, %{"cred1" => %{name: "cred1"}}})
+    :persistent_term.put({StateSync, :settings}, %{cache: %{enabled: true}})
+
+    assert {:ok, %{users: %{"u1" => %{id: "u1"}}}} = StateSync.fetch(:identities)
+    assert %{"cred1" => %{name: "cred1"}} = StateSync.get(:credentials, fn -> :fallback end)
+    assert %{cache: %{enabled: true}} = StateSync.get(:settings, fn -> :fallback end)
+    assert :persistent_term.get({StateSync, :identities}, :absent) == :absent
+    assert :persistent_term.get({StateSync, :credentials}, :absent) == :absent
+
+    :ets.insert(StateSync, {:checked_at, now - 10_000})
+
+    assert :error = StateSync.fetch(:identities)
+    assert :error = StateSync.fetch(:settings)
+    assert :fallback == StateSync.get(:identities, fn -> :fallback end)
+    assert :fallback == StateSync.get(:credentials, fn -> :fallback end)
+    assert :fallback == StateSync.get(:settings, fn -> :fallback end)
+  end
+
+  defp restore_env(key, nil), do: Application.delete_env(:waarn, key)
+  defp restore_env(key, val), do: Application.put_env(:waarn, key, val)
 end

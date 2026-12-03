@@ -21,20 +21,24 @@ defmodule Waarn.Router do
   ]
 
   def chat_completion(params, opts \\ []) do
+    case chat_completion_with_meta(params, opts) do
+      {:ok, resp, _meta} -> {:ok, resp}
+      error -> error
+    end
+  end
+
+  def chat_completion_with_meta(params, opts \\ []) do
     principal = Keyword.get(opts, :principal)
 
     with {:ok, checked_params} <- Guardrail.run_pre(params),
          {:ok, routed_params, classifier_meta} <- Classifier.resolve_model(checked_params, opts),
          :ok <- Auth.authorize_model(principal, routed_params["model"]) do
-      Process.put(:waarn_classifier_meta, classifier_meta)
-
       case Cache.get(:chat_completions, routed_params, opts) do
         {:hit, cached} ->
-          Process.put(:waarn_cache_status, "HIT")
-          {:ok, cached}
+          {:ok, cached, %{cache_status: "HIT", classifier_meta: classifier_meta}}
 
         cache_state ->
-          Process.put(:waarn_cache_status, if(cache_state == :miss, do: "MISS", else: nil))
+          cache_status = if(cache_state == :miss, do: "MISS", else: nil)
 
           with {:ok, resp} <-
                  dispatch(routed_params, :chat_completions, opts, fn mod, deployment ->
@@ -42,54 +46,100 @@ defmodule Waarn.Router do
                  end),
                {:ok, final_resp} <- Guardrail.run_post(resp) do
             Cache.put(:chat_completions, routed_params, final_resp, opts)
-            {:ok, final_resp}
+            {:ok, final_resp, %{cache_status: cache_status, classifier_meta: classifier_meta}}
           end
       end
     end
   end
 
   def chat_completion_stream(params, acc, on_chunk, opts \\ []) when is_function(on_chunk, 2) do
+    case chat_completion_stream_with_meta(params, acc, on_chunk, opts) do
+      {:ok, final_acc, _meta} -> {:ok, final_acc}
+      error -> error
+    end
+  end
+
+  def chat_completion_stream_with_meta(params, acc, on_chunk, opts \\ [])
+      when is_function(on_chunk, 2) do
     principal = Keyword.get(opts, :principal)
-    wrapped_chunk = wrap_stream_guardrail(on_chunk)
 
     with {:ok, checked_params} <- Guardrail.run_pre(params),
          {:ok, routed_params, classifier_meta} <- Classifier.resolve_model(checked_params, opts),
          :ok <- Auth.authorize_model(principal, routed_params["model"]) do
-      Process.put(:waarn_classifier_meta, classifier_meta)
+      meta = %{cache_status: nil, classifier_meta: classifier_meta}
 
-      dispatch(routed_params, :chat_completions_stream, opts, fn mod, deployment ->
-        mod.chat_completion_stream(deployment, routed_params, acc, wrapped_chunk)
-      end)
+      if stream_pii_redaction_enabled?() do
+        wrapped_chunk = fn chunk, {user_acc, pii_state} ->
+          {chunks, next_pii_state} = PIIRedaction.redact_sse_chunk(chunk, pii_state)
+
+          next_user_acc =
+            Enum.reduce(chunks, user_acc, fn emitted, acc_in ->
+              on_chunk.(emitted, acc_in)
+            end)
+
+          {next_user_acc, next_pii_state}
+        end
+
+        case dispatch(routed_params, :chat_completions_stream, opts, fn mod, deployment ->
+               mod.chat_completion_stream(
+                 deployment,
+                 routed_params,
+                 {acc, PIIRedaction.new_stream_state()},
+                 wrapped_chunk
+               )
+             end) do
+          {:ok, {final_user_acc, pii_state}} ->
+            {remaining_chunks, _} = PIIRedaction.flush_stream_state(pii_state)
+
+            flushed_acc =
+              Enum.reduce(remaining_chunks, final_user_acc, fn emitted, acc_in ->
+                on_chunk.(emitted, acc_in)
+              end)
+
+            {:ok, flushed_acc, meta}
+
+          other ->
+            other
+        end
+      else
+        case dispatch(routed_params, :chat_completions_stream, opts, fn mod, deployment ->
+               mod.chat_completion_stream(deployment, routed_params, acc, on_chunk)
+             end) do
+          {:ok, final_acc} -> {:ok, final_acc, meta}
+          other -> other
+        end
+      end
     end
   end
 
   def embeddings(params, opts \\ []) do
-    with {:ok, checked_params} <- Guardrail.run_pre(params) do
+    case embeddings_with_meta(params, opts) do
+      {:ok, resp, _meta} -> {:ok, resp}
+      error -> error
+    end
+  end
+
+  def embeddings_with_meta(params, opts \\ []) do
+    principal = Keyword.get(opts, :principal)
+
+    with {:ok, checked_params} <- Guardrail.run_pre(params),
+         :ok <- Auth.authorize_model(principal, checked_params["model"]) do
       case Cache.get(:embeddings, checked_params, opts) do
         {:hit, cached} ->
-          Process.put(:waarn_cache_status, "HIT")
-          {:ok, cached}
+          {:ok, cached, %{cache_status: "HIT", classifier_meta: nil}}
 
         cache_state ->
-          Process.put(:waarn_cache_status, if(cache_state == :miss, do: "MISS", else: nil))
+          cache_status = if(cache_state == :miss, do: "MISS", else: nil)
 
           with {:ok, resp} <-
                  dispatch(checked_params, :embeddings, opts, fn mod, deployment ->
                    mod.embeddings(deployment, checked_params)
                  end) do
             Cache.put(:embeddings, checked_params, resp, opts)
-            {:ok, resp}
+            {:ok, resp, %{cache_status: cache_status, classifier_meta: nil}}
           end
       end
     end
-  end
-
-  def last_cache_status do
-    Process.delete(:waarn_cache_status)
-  end
-
-  def last_classifier_meta do
-    Process.delete(:waarn_classifier_meta)
   end
 
   def image_generation(params, opts \\ []) do
@@ -124,18 +174,11 @@ defmodule Waarn.Router do
     end
   end
 
-  defp wrap_stream_guardrail(on_chunk) do
-    redact_output? =
-      Enum.any?(Config.guardrails(), fn
-        %{type: :pii_redaction} = cfg -> Map.get(cfg, :redact_output, true)
-        _ -> false
-      end)
-
-    if redact_output? do
-      fn chunk, acc -> on_chunk.(PIIRedaction.redact_sse_chunk(chunk), acc) end
-    else
-      on_chunk
-    end
+  defp stream_pii_redaction_enabled? do
+    Enum.any?(Config.guardrails(), fn
+      %{type: :pii_redaction} = cfg -> Map.get(cfg, :redact_output, true)
+      _ -> false
+    end)
   end
 
   defp call_optional(mod, fun, args) do
@@ -190,10 +233,30 @@ defmodule Waarn.Router do
 
   defp execute_plan(deployments, endpoint, settings, opts, fun) do
     max_attempts = max(settings.num_retries, 0) + 1
-    attempt_deployments(deployments, endpoint, settings, max_attempts, opts, fun, nil)
+    deadline_ms = System.monotonic_time(:millisecond) + request_deadline_ms(opts)
+
+    attempt_deployments(
+      deployments,
+      endpoint,
+      settings,
+      max_attempts,
+      deadline_ms,
+      opts,
+      fun,
+      nil
+    )
   end
 
-  defp attempt_deployments([], _endpoint, _settings, _max_attempts, _opts, _fun, last_error) do
+  defp attempt_deployments(
+         [],
+         _endpoint,
+         _settings,
+         _max_attempts,
+         _deadline_ms,
+         _opts,
+         _fun,
+         last_error
+       ) do
     {:error, last_error || :model_not_found}
   end
 
@@ -202,6 +265,7 @@ defmodule Waarn.Router do
          endpoint,
          settings,
          max_attempts,
+         deadline_ms,
          opts,
          fun,
          _last_error
@@ -212,7 +276,16 @@ defmodule Waarn.Router do
         {:error, reason}
 
       {:ok, mod} ->
-        case run_with_retries(mod, deployment, endpoint, settings, max_attempts, opts, fun) do
+        case run_with_retries(
+               mod,
+               deployment,
+               endpoint,
+               settings,
+               max_attempts,
+               deadline_ms,
+               opts,
+               fun
+             ) do
           {:ok, _} = ok ->
             ok
 
@@ -223,8 +296,17 @@ defmodule Waarn.Router do
             :ok
 
           {:error, reason} ->
-            if retryable_error?(reason) do
-              attempt_deployments(rest, endpoint, settings, max_attempts, opts, fun, reason)
+            if retryable_error?(reason) and remaining_deadline_ms(deadline_ms) > 0 do
+              attempt_deployments(
+                rest,
+                endpoint,
+                settings,
+                max_attempts,
+                deadline_ms,
+                opts,
+                fun,
+                reason
+              )
             else
               {:error, reason}
             end
@@ -232,12 +314,30 @@ defmodule Waarn.Router do
     end
   end
 
-  defp run_with_retries(mod, deployment, endpoint, settings, attempts_left, opts, fun) do
+  defp run_with_retries(
+         mod,
+         deployment,
+         endpoint,
+         settings,
+         attempts_left,
+         deadline_ms,
+         opts,
+         fun
+       ) do
     resolved_deployment = Waarn.Credentials.attach_to_deployment(deployment)
 
     case Security.validate_upstream_url(resolved_deployment[:api_base]) do
       :ok ->
-        execute_attempt(mod, resolved_deployment, endpoint, settings, attempts_left, opts, fun)
+        execute_attempt(
+          mod,
+          resolved_deployment,
+          endpoint,
+          settings,
+          attempts_left,
+          deadline_ms,
+          opts,
+          fun
+        )
 
       {:error, reason} ->
         error = {:config_error, "invalid upstream url: #{reason}"}
@@ -246,7 +346,16 @@ defmodule Waarn.Router do
     end
   end
 
-  defp execute_attempt(mod, deployment, endpoint, settings, attempts_left, opts, fun) do
+  defp execute_attempt(
+         mod,
+         deployment,
+         endpoint,
+         settings,
+         attempts_left,
+         deadline_ms,
+         opts,
+         fun
+       ) do
     start_time = System.monotonic_time()
     result = fun.(mod, deployment)
     duration = System.monotonic_time() - start_time
@@ -278,8 +387,28 @@ defmodule Waarn.Router do
             settings.cooldown_time_ms
           )
 
-          if attempts_left > 1 and not DeploymentTracker.in_cooldown?(deployment.id) do
-            run_with_retries(mod, deployment, endpoint, settings, attempts_left - 1, opts, fun)
+          remaining_ms = remaining_deadline_ms(deadline_ms)
+
+          if attempts_left > 1 and remaining_ms > 0 and
+               not DeploymentTracker.in_cooldown?(deployment.id) do
+            attempt_index = max(settings.num_retries + 1 - attempts_left, 0)
+            sleep_retry_backoff(attempt_index, reason, remaining_ms)
+
+            if remaining_deadline_ms(deadline_ms) > 0 do
+              run_with_retries(
+                mod,
+                deployment,
+                endpoint,
+                settings,
+                attempts_left - 1,
+                deadline_ms,
+                opts,
+                fun
+              )
+            else
+              record_spend(deployment, %{}, latency_ms, :error, opts, reason)
+              {:error, reason}
+            end
           else
             record_spend(deployment, %{}, latency_ms, :error, opts, reason)
             {:error, reason}
@@ -299,6 +428,13 @@ defmodule Waarn.Router do
         _ -> %{}
       end
 
+    trusted_cost =
+      if deployment.provider == :openrouter or Map.get(deployment, :trust_upstream_cost, false) do
+        Map.get(usage, "cost")
+      else
+        nil
+      end
+
     Waarn.Budget.record_request(
       principal: Keyword.get(opts, :principal),
       request_id: Keyword.get(opts, :request_id),
@@ -310,11 +446,71 @@ defmodule Waarn.Router do
       prompt_tokens: Map.get(usage, "prompt_tokens", 0),
       completion_tokens: Map.get(usage, "completion_tokens", 0),
       total_tokens: Map.get(usage, "total_tokens", 0),
-      cost_usd: Map.get(usage, "cost"),
+      cost_usd: trusted_cost,
       latency_ms: latency_ms,
       status: status,
       error_detail: sanitize_detail(error_detail(reason), deployment, opts[:request_params])
     )
+  end
+
+  defp sleep_retry_backoff(attempt_index, reason, remaining_ms) do
+    base_ms = Application.get_env(:waarn, :retry_base_delay_ms, 50)
+    max_delay_ms = Application.get_env(:waarn, :retry_max_delay_ms, 2_000)
+
+    delay_ms =
+      case extract_retry_after_ms(reason) do
+        ms when is_integer(ms) and ms > 0 ->
+          min(ms, min(remaining_ms, max_delay_ms))
+
+        _ ->
+          if base_ms > 0 do
+            cap_ms = min(base_ms * trunc(:math.pow(2, min(attempt_index, 6))), max_delay_ms)
+            min(:rand.uniform(cap_ms), remaining_ms)
+          else
+            0
+          end
+      end
+
+    if delay_ms > 0 do
+      Process.sleep(delay_ms)
+    end
+  end
+
+  defp extract_retry_after_ms({:upstream_error, _status, body}) when is_map(body) do
+    val =
+      Map.get(body, "retry_after") ||
+        Map.get(body, "retry-after") ||
+        get_in(body, ["error", "retry_after"])
+
+    parse_retry_after_ms(val)
+  end
+
+  defp extract_retry_after_ms(_), do: nil
+
+  defp parse_retry_after_ms(seconds) when is_integer(seconds) and seconds > 0, do: seconds * 1_000
+
+  defp parse_retry_after_ms(seconds) when is_float(seconds) and seconds > 0,
+    do: trunc(seconds * 1_000)
+
+  defp parse_retry_after_ms(val) when is_binary(val) do
+    case Float.parse(String.trim(val)) do
+      {seconds, ""} when seconds > 0 -> trunc(seconds * 1_000)
+      _ -> nil
+    end
+  end
+
+  defp parse_retry_after_ms(_), do: nil
+
+  defp request_deadline_ms(opts) do
+    Keyword.get(
+      opts,
+      :retry_deadline_ms,
+      Application.get_env(:waarn, :request_retry_deadline_ms, 120_000)
+    )
+  end
+
+  defp remaining_deadline_ms(deadline_ms) do
+    deadline_ms - System.monotonic_time(:millisecond)
   end
 
   defp error_detail(nil), do: nil

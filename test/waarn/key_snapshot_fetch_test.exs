@@ -46,4 +46,16 @@ defmodule Waarn.KeySnapshotFetchTest do
                fn _, _ -> {:ok, "wrong"} end
              )
   end
+
+  test "falls back to source when peer task crashes unexpectedly" do
+    manifest = KeySnapshotManifest.build(42, ["one"])
+
+    assert {:ok, ["one"]} =
+             KeySnapshotFetch.fetch(
+               manifest,
+               [:peer],
+               fn _, _, _ -> Process.exit(self(), :kill) end,
+               fn _, 0 -> {:ok, "one"} end
+             )
+  end
 end

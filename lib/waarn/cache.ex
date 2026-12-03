@@ -2,6 +2,7 @@ defmodule Waarn.Cache do
   use GenServer
 
   @table :waarn_response_cache
+  @epoch_valkey_key "waarn:cache:epoch"
   @sweep_interval_ms 60_000
   @max_ets_entries 10_000
 
@@ -24,6 +25,7 @@ defmodule Waarn.Cache do
   end
 
   def reset do
+    bump_valkey_epoch()
     apply_remote_reset()
     Waarn.Cluster.broadcast(:cache_flush)
     :ok
@@ -62,9 +64,10 @@ defmodule Waarn.Cache do
 
     scope = principal_scope(Keyword.get(opts, :principal))
     guardrail_fp = guardrails_fingerprint()
+    epoch = cache_epoch()
 
     digest =
-      :crypto.hash(:sha256, "#{endpoint}:#{scope}:#{guardrail_fp}:" <> canonical)
+      :crypto.hash(:sha256, "#{epoch}:#{endpoint}:#{scope}:#{guardrail_fp}:" <> canonical)
       |> Base.encode16(case: :lower)
 
     "cache:#{endpoint}:#{digest}"
@@ -109,12 +112,30 @@ defmodule Waarn.Cache do
 
   def sweep_expired do
     now = System.monotonic_time(:second)
+    :ets.select_delete(@table, [{{:_, :_, :"$1"}, [{:"=<", :"$1", now}], [true]}])
+    :ok
+  end
 
-    :ets.tab2list(@table)
-    |> Enum.each(fn
-      {key, _encoded, expires_at} when expires_at <= now -> :ets.delete(@table, key)
-      _ -> :ok
-    end)
+  defp cache_epoch do
+    case Process.whereis(Waarn.Valkey) do
+      nil ->
+        "0"
+
+      conn ->
+        case Redix.command(conn, ["GET", @epoch_valkey_key]) do
+          {:ok, nil} -> "0"
+          {:ok, val} when is_binary(val) -> val
+          {:ok, val} when is_integer(val) -> Integer.to_string(val)
+          _ -> "0"
+        end
+    end
+  end
+
+  defp bump_valkey_epoch do
+    case Process.whereis(Waarn.Valkey) do
+      nil -> :ok
+      conn -> _ = Redix.command(conn, ["INCR", @epoch_valkey_key])
+    end
 
     :ok
   end

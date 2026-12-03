@@ -25,7 +25,13 @@ defmodule Waarn.Credentials do
       write_concurrency: true
     ])
 
-    {:ok, %{}}
+    {:ok, %{}, {:continue, :hydrate}}
+  end
+
+  @impl true
+  def handle_continue(:hydrate, state) do
+    hydrate_from_repo()
+    {:noreply, state}
   end
 
   def reset do
@@ -35,6 +41,39 @@ defmodule Waarn.Credentials do
 
   def put_credential(name, provider, secrets)
       when is_binary(name) and name != "" and is_map(secrets) do
+    GenServer.call(__MODULE__, {:put_credential, name, provider, secrets})
+  end
+
+  def update_credential(name, provider, secrets)
+      when is_binary(name) and name != "" and is_map(secrets) do
+    GenServer.call(__MODULE__, {:update_credential, name, provider, secrets})
+  end
+
+  def get_credential(name) when is_binary(name) do
+    case credential(name) do
+      {:ok, record} -> {:ok, public_view(record)}
+      :error -> {:error, :not_found}
+    end
+  end
+
+  def delete_credential(name) when is_binary(name) do
+    GenServer.call(__MODULE__, {:delete_credential, name})
+  end
+
+  @impl true
+  def handle_call({:put_credential, name, provider, secrets}, _from, state) do
+    {:reply, do_put_credential(name, provider, secrets), state}
+  end
+
+  def handle_call({:update_credential, name, provider, secrets}, _from, state) do
+    {:reply, do_update_credential(name, provider, secrets), state}
+  end
+
+  def handle_call({:delete_credential, name}, _from, state) do
+    {:reply, do_delete_credential(name), state}
+  end
+
+  defp do_put_credential(name, provider, secrets) do
     clean_secrets = normalize_secrets(secrets)
 
     with :ok <- validate_secret_paths(clean_secrets) do
@@ -66,15 +105,18 @@ defmodule Waarn.Credentials do
                })
              end) do
         apply_remote_upsert(record)
-        Waarn.Cluster.broadcast({:credential_upsert, record})
+
+        Waarn.Cluster.broadcast(
+          {:credential_upsert, encrypted_broadcast_record(record, encrypted)}
+        )
+
         Audit.log("credential.put", %{name: name, provider: record.provider})
         {:ok, public_view(record)}
       end
     end
   end
 
-  def update_credential(name, provider, secrets)
-      when is_binary(name) and name != "" and is_map(secrets) do
+  defp do_update_credential(name, provider, secrets) do
     case credential(name) do
       {:ok, existing} ->
         incoming = normalize_secrets(secrets)
@@ -106,7 +148,11 @@ defmodule Waarn.Credentials do
                    })
                  end) do
             apply_remote_upsert(record)
-            Waarn.Cluster.broadcast({:credential_upsert, record})
+
+            Waarn.Cluster.broadcast(
+              {:credential_upsert, encrypted_broadcast_record(record, encrypted)}
+            )
+
             Audit.log("credential.update", %{name: name, provider: record.provider})
             {:ok, public_view(record)}
           end
@@ -117,20 +163,19 @@ defmodule Waarn.Credentials do
     end
   end
 
-  def get_credential(name) when is_binary(name) do
-    case credential(name) do
-      {:ok, record} -> {:ok, public_view(record)}
-      :error -> {:error, :not_found}
-    end
-  end
-
-  def delete_credential(name) when is_binary(name) do
+  defp do_delete_credential(name) do
     with :ok <- persist_sync(fn -> CredentialQueries.delete_credential_by_name(name: name) end) do
       apply_remote_delete(name)
       Waarn.Cluster.broadcast({:credential_delete, name})
       Audit.log("credential.delete", %{name: name})
       :ok
     end
+  end
+
+  defp encrypted_broadcast_record(record, encrypted) do
+    record
+    |> Map.delete(:secrets)
+    |> Map.put(:encrypted_payload, encrypted)
   end
 
   def list_credentials do
@@ -184,6 +229,23 @@ defmodule Waarn.Credentials do
 
       _ ->
         settings[:api_key] || System.get_env("TYPESAFE_API_KEY")
+    end
+  end
+
+  def apply_remote_upsert(%{encrypted_payload: encrypted} = payload) when is_binary(encrypted) do
+    with {:ok, json} <- decrypt(encrypted),
+         {:ok, decoded} <- Jason.decode(json) do
+      record =
+        payload
+        |> Map.delete(:encrypted_payload)
+        |> Map.put(:secrets, normalize_secrets(decoded))
+
+      :ets.insert(@table, {record.name, record})
+      :ok
+    else
+      {:error, reason} ->
+        Logger.error("remote credential decrypt failed for #{payload.name}: #{inspect(reason)}")
+        :ok
     end
   end
 
@@ -323,10 +385,23 @@ defmodule Waarn.Credentials do
   end
 
   defp encrypt(plaintext) when is_binary(plaintext) do
+    salt = :crypto.strong_rand_bytes(16)
     iv = :crypto.strong_rand_bytes(12)
-    key = encryption_key()
+    key = derive_record_key(encryption_key(), salt)
     {ciphertext, tag} = :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, plaintext, @aad, true)
-    <<iv::binary-size(12), tag::binary-size(16), ciphertext::binary>>
+    <<"w2", salt::binary-size(16), iv::binary-size(12), tag::binary-size(16), ciphertext::binary>>
+  end
+
+  defp decrypt(
+         <<"w2", salt::binary-size(16), iv::binary-size(12), tag::binary-size(16),
+           ciphertext::binary>>
+       ) do
+    key = derive_record_key(encryption_key(), salt)
+
+    case decrypt_with_key(key, iv, tag, ciphertext) do
+      {:ok, plaintext} -> {:ok, plaintext}
+      :error -> {:error, :decryption_failed}
+    end
   end
 
   defp decrypt(<<iv::binary-size(12), tag::binary-size(16), ciphertext::binary>>) do
@@ -344,6 +419,10 @@ defmodule Waarn.Credentials do
 
   defp decrypt(_), do: {:error, :invalid_ciphertext}
 
+  defp derive_record_key(master_key, salt) do
+    :crypto.mac(:hmac, :sha256, master_key, salt)
+  end
+
   defp decrypt_with_key(key, iv, tag, ciphertext) do
     case :crypto.crypto_one_time_aead(:aes_256_gcm, key, iv, ciphertext, @aad, tag, false) do
       plaintext when is_binary(plaintext) -> {:ok, plaintext}
@@ -353,7 +432,8 @@ defmodule Waarn.Credentials do
 
   defp encryption_key do
     raw = raw_encryption_secret()
-    cache_key = {__MODULE__, :kdf_key, raw}
+    digest = :crypto.hash(:sha256, raw)
+    cache_key = {__MODULE__, :kdf_key, digest}
 
     case :persistent_term.get(cache_key, nil) do
       nil ->
@@ -371,10 +451,21 @@ defmodule Waarn.Credentials do
   end
 
   defp raw_encryption_secret do
-    Application.get_env(:waarn, :encryption_key) ||
-      System.get_env("WAARN_ENCRYPTION_KEY") ||
-      System.get_env("SECRET_KEY_BASE") ||
-      "waarn_local_dev_encryption_key"
+    secret =
+      Application.get_env(:waarn, :encryption_key) ||
+        System.get_env("WAARN_ENCRYPTION_KEY") ||
+        System.get_env("SECRET_KEY_BASE")
+
+    cond do
+      is_binary(secret) and secret != "" ->
+        secret
+
+      Application.get_env(:waarn, :env) == :prod ->
+        raise "WAARN_ENCRYPTION_KEY or SECRET_KEY_BASE must be set in production"
+
+      true ->
+        "waarn_local_dev_encryption_key"
+    end
   end
 
   defp persist_sync(fun) do

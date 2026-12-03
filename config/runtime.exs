@@ -111,11 +111,18 @@ if config_env() != :test do
       _ -> allow_insecure_dev
     end
 
+  trusted_proxy_cidrs =
+    (System.get_env("WAARN_TRUSTED_PROXY_CIDRS") || "")
+    |> String.split(",", trim: true)
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+
   config :waarn,
     master_key: master_key,
     encryption_key: encryption_key,
     allow_open_dev_mode: allow_insecure_dev,
     allow_private_upstreams: allow_private_upstreams,
+    trusted_proxy_cidrs: trusted_proxy_cidrs,
     session_cookie_secure: session_cookie_secure,
     session_signing_salt: session_signing_salt,
     secrets_dir: System.get_env("WAARN_SECRETS_DIR") || "/secrets",
@@ -123,7 +130,9 @@ if config_env() != :test do
     gcp_wif_auth: System.get_env("WAARN_GCP_WIF_AUTH") == "true",
     ops_metrics_token: System.get_env("OPS_METRICS_TOKEN"),
     valkey_ssl: System.get_env("VALKEY_SSL") == "true",
-    valkey_password: System.get_env("VALKEY_PASSWORD")
+    valkey_ca_cert_file: System.get_env("VALKEY_CA_CERT_FILE"),
+    valkey_password: System.get_env("VALKEY_PASSWORD"),
+    enable_swagger_ui: System.get_env("WAARN_ENABLE_SWAGGER_UI") == "true"
 
   force_ssl_opts =
     if System.get_env("FORCE_SSL") == "true" do
