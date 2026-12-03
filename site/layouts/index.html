@@ -1,44 +1,17 @@
 {{ define "main" }}
 <header class="site-header">
-  <div class="header-top">
-    <h1 class="brand-heading">
-      <svg class="brand-mark" viewBox="0 0 5 5" width="26" height="26" shape-rendering="crispEdges" aria-hidden="true">
-        <rect fill="currentColor" x="0" y="0" width="1" height="4"/>
-        <rect fill="currentColor" x="4" y="0" width="1" height="4"/>
-        <rect fill="currentColor" x="2" y="2" width="1" height="1"/>
-        <rect fill="currentColor" x="1" y="3" width="1" height="2"/>
-        <rect fill="currentColor" x="3" y="3" width="1" height="2"/>
-        <rect fill="var(--accent)" x="2" y="0" width="1" height="1"/>
-      </svg>
-      <span>waarn</span>
-    </h1>
-    <nav class="header-nav">
-      <a href="#ports">Ports</a>
-      <a href="#providers--routing">Routing</a>
-      <a href="#access-and-usage">Access &amp; Usage</a>
-      <a href="#deployment--quickstart">Deploy</a>
-      <a href="https://github.com/polera/waarn">GitHub</a>
-    </nav>
-  </div>
-  <p class="tagline">Workflow Aware Agent Routing Network - Intelligent AI Gateway built on Elixir, OTP, and Phoenix LiveView.</p>
+  <h1>
+    <img src="{{ "logo.svg" | relURL }}" width="26" height="26" alt="">
+    {{ .Title }}
+  </h1>
+  <nav aria-label="Project links">
+    <a href="https://github.com/polera/waarn">GitHub</a>
+    <a href="https://github.com/polera/waarn/blob/main/README.md">README</a>
+  </nav>
 </header>
 
-<article class="content">
+<main id="main-content" tabindex="-1">
+  <p>{{ .Description }}</p>
   {{ .Content }}
-
-  <section aria-labelledby="access-and-usage">
-    <h2 id="access-and-usage">Access &amp; Usage</h2>
-    <ul>
-      <li><strong>Scoped access:</strong> Global administrators manage the gateway; organization administrators manage their own users and reporting.</li>
-      <li><strong>Bounded sub-keys:</strong> Issue proxy-only keys for a user by email, with a required spend limit and expiration. Organization and team policies can cap their lifetime.</li>
-      <li><strong>Usage reporting:</strong> Explore organization, team, and user rollups with model and agent harness/version breakdowns, filters, and CSV downloads.</li>
-    </ul>
-    <p>Sign in to the Admin UI with a master key or an administrator API key. The generated API reference is available in the Admin UI at <code>/swaggerui</code>.</p>
-  </section>
-</article>
-
-<footer class="site-footer">
-  <span>waarn</span>
-  <a href="https://github.com/polera/waarn">github.com/polera/waarn</a>
-</footer>
+</main>
 {{ end }}
