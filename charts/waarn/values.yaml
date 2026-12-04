@@ -21,6 +21,12 @@ cloudAuth:
 
 clusterDomain: cluster.local
 
+cluster:
+  distributionTls:
+    enabled: false
+    existingSecret: ""
+    mountPath: /etc/waarn/dist-tls
+
 existingSecret: ""
 
 tls:

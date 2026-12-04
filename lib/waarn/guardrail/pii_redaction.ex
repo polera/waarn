@@ -4,6 +4,7 @@ defmodule Waarn.Guardrail.PIIRedaction do
   @email_regex ~r/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/
   @ssn_regex ~r/\b\d{3}-\d{2}-\d{4}\b/
   @cc_regex ~r/\b\d{4}(?:[ -]?\d{4}){2,3}\b/
+  @stream_holdback_graphemes 64
 
   @impl true
   def pre_call(params, config) do
@@ -46,6 +47,121 @@ defmodule Waarn.Guardrail.PIIRedaction do
   end
 
   def redact_text(other), do: other
+
+  def new_stream_state do
+    %{buffers: %{}, last_template: nil}
+  end
+
+  def redact_sse_chunk("data: " <> rest = chunk, state) when is_map(state) do
+    trimmed = String.trim(rest)
+
+    if trimmed == "[DONE]" do
+      {flushed_chunks, next_state} = flush_stream_state(state)
+      {flushed_chunks ++ [chunk], next_state}
+    else
+      case Jason.decode(trimmed) do
+        {:ok, %{"choices" => choices} = payload} when is_list(choices) ->
+          {next_choices, next_state} =
+            Enum.map_reduce(choices, state, &redact_buffered_stream_choice(&1, &2, payload))
+
+          has_finish? =
+            Enum.any?(next_choices, fn choice ->
+              not is_nil(choice["finish_reason"])
+            end)
+
+          if has_finish? do
+            {final_choices, flushed_state} = flush_choices(next_choices, next_state)
+
+            encoded =
+              "data: " <> Jason.encode!(Map.put(payload, "choices", final_choices)) <> "\n\n"
+
+            {[encoded], flushed_state}
+          else
+            encoded =
+              "data: " <> Jason.encode!(Map.put(payload, "choices", next_choices)) <> "\n\n"
+
+            {[encoded], next_state}
+          end
+
+        _ ->
+          {[chunk], state}
+      end
+    end
+  end
+
+  def redact_sse_chunk(chunk, state) when is_map(state), do: {[chunk], state}
+
+  def flush_stream_state(%{buffers: buffers, last_template: template} = state)
+      when map_size(buffers) > 0 and is_map(template) do
+    choices =
+      buffers
+      |> Enum.sort_by(fn {idx, _} -> idx end)
+      |> Enum.reject(fn {_idx, buf} -> buf == "" end)
+      |> Enum.map(fn {idx, buf} ->
+        %{
+          "index" => idx,
+          "delta" => %{"content" => redact_text(buf)},
+          "finish_reason" => nil
+        }
+      end)
+
+    next_state = %{state | buffers: %{}}
+
+    if choices == [] do
+      {[], next_state}
+    else
+      encoded = "data: " <> Jason.encode!(Map.put(template, "choices", choices)) <> "\n\n"
+      {[encoded], next_state}
+    end
+  end
+
+  def flush_stream_state(state), do: {[], %{state | buffers: %{}}}
+
+  defp redact_buffered_stream_choice(
+         %{"delta" => %{"content" => content} = delta} = choice,
+         state,
+         payload
+       )
+       when is_binary(content) do
+    idx = Map.get(choice, "index", 0)
+    combined = Map.get(state.buffers, idx, "") <> content
+    redacted = redact_text(combined)
+    len = String.length(redacted)
+
+    {emit, keep} =
+      if len > @stream_holdback_graphemes do
+        String.split_at(redacted, len - @stream_holdback_graphemes)
+      else
+        {"", redacted}
+      end
+
+    next_state = %{
+      state
+      | buffers: Map.put(state.buffers, idx, keep),
+        last_template: Map.drop(payload, ["choices"])
+    }
+
+    {Map.put(choice, "delta", Map.put(delta, "content", emit)), next_state}
+  end
+
+  defp redact_buffered_stream_choice(choice, state, _payload), do: {choice, state}
+
+  defp flush_choices(choices, state) do
+    Enum.map_reduce(choices, state, fn choice, acc ->
+      idx = Map.get(choice, "index", 0)
+      buffered = Map.get(acc.buffers, idx, "")
+
+      if buffered == "" do
+        {choice, acc}
+      else
+        delta = Map.get(choice, "delta", %{})
+        existing = Map.get(delta, "content") || ""
+        merged = redact_text(existing <> buffered)
+        updated_choice = Map.put(choice, "delta", Map.put(delta, "content", merged))
+        {updated_choice, %{acc | buffers: Map.delete(acc.buffers, idx)}}
+      end
+    end)
+  end
 
   def redact_sse_chunk("data: " <> rest = chunk) do
     trimmed = String.trim(rest)

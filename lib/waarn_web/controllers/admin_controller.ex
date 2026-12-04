@@ -45,8 +45,13 @@ defmodule WaarnWeb.AdminController do
 
   def generate_key(conn, params) do
     case Auth.generate_key(params) do
-      {:ok, key} -> json(conn, serialize_record(key))
-      {:error, reason} -> render_error(conn, reason)
+      {:ok, key} ->
+        conn
+        |> put_resp_header("cache-control", "no-store")
+        |> json(key |> Map.delete(:key_hash) |> serialize_record())
+
+      {:error, reason} ->
+        render_error(conn, reason)
     end
   end
 
@@ -455,6 +460,12 @@ defmodule WaarnWeb.AdminController do
 
   defp render_error(conn, :invalid_sub_key_expiration),
     do: bad_request(conn, "expires_at must be a future ISO-8601 timestamp")
+
+  defp render_error(conn, :invalid_expires_at),
+    do: bad_request(conn, "expires_at must be a valid ISO-8601 timestamp")
+
+  defp render_error(conn, :invalid_datetime),
+    do: bad_request(conn, "timestamp must be a valid ISO-8601 datetime")
 
   defp render_error(conn, :invalid_sub_key_assignment),
     do:

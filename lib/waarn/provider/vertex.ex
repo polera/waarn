@@ -14,7 +14,7 @@ defmodule Waarn.Provider.Vertex do
          {:ok, url} <- vertex_url(deployment, ":generateContent") do
       body = translate_chat_request(params)
 
-      case Req.post(url, req_options(deployment, token, json: body)) do
+      case Waarn.Security.pinned_post(url, req_options(deployment, token, json: body)) do
         {:ok, %Req.Response{status: status, body: resp_body}} when status in 200..299 ->
           {:ok, translate_chat_response(resp_body, deployment.model_name)}
 
@@ -70,7 +70,10 @@ defmodule Waarn.Provider.Vertex do
         end
       end
 
-      case Req.post(url, req_options(deployment, token, json: body, into: into_fun)) do
+      case Waarn.Security.pinned_post(
+             url,
+             req_options(deployment, token, json: body, into: into_fun)
+           ) do
         {:ok, %Req.Response{status: status} = resp} when status in 200..299 ->
           final_acc = Req.Response.get_private(resp, :stream_acc, acc)
 
@@ -96,7 +99,10 @@ defmodule Waarn.Provider.Vertex do
       inputs = normalize_embedding_inputs(Map.get(params, "input"))
       instances = Enum.map(inputs, fn text -> %{"content" => text} end)
 
-      case Req.post(url, req_options(deployment, token, json: %{"instances" => instances})) do
+      case Waarn.Security.pinned_post(
+             url,
+             req_options(deployment, token, json: %{"instances" => instances})
+           ) do
         {:ok, %Req.Response{status: status, body: resp_body}} when status in 200..299 ->
           {:ok, translate_embeddings_response(resp_body, deployment.model_name)}
 
@@ -118,7 +124,7 @@ defmodule Waarn.Provider.Vertex do
         "parameters" => %{"sampleCount" => Map.get(params, "n", 1)}
       }
 
-      case Req.post(url, req_options(deployment, token, json: body)) do
+      case Waarn.Security.pinned_post(url, req_options(deployment, token, json: body)) do
         {:ok, %Req.Response{status: status, body: resp_body}} when status in 200..299 ->
           data =
             resp_body
@@ -512,24 +518,48 @@ defmodule Waarn.Provider.Vertex do
       is_binary(deployment[:api_base]) and deployment[:api_base] != "" ->
         base = String.trim_trailing(deployment[:api_base], "/")
 
-        {:ok,
-         "#{base}/v1/projects/#{project_id}/locations/#{location}/publishers/google/models/#{model}#{action}"}
+        with :ok <- validate_optional_host_segment(project_id),
+             :ok <- Security.validate_host_segment(location),
+             :ok <- Security.validate_model_segment(model),
+             url =
+               "#{base}/v1/projects/#{project_id}/locations/#{location}/publishers/google/models/#{model}#{action}",
+             :ok <- Security.validate_upstream_url(url) do
+          {:ok, url}
+        else
+          {:error, reason} ->
+            {:error, {:config_error, "invalid vertex endpoint (#{reason})"}}
+        end
 
       is_nil(project_id) ->
         {:error, {:config_error, "missing project_id for vertex deployment"}}
 
       true ->
-        host =
-          if location == "global" do
-            "https://aiplatform.googleapis.com"
-          else
-            "https://#{location}-aiplatform.googleapis.com"
-          end
+        with :ok <- Security.validate_host_segment(project_id),
+             :ok <- Security.validate_host_segment(location),
+             :ok <- Security.validate_model_segment(model) do
+          host =
+            if location == "global" do
+              "https://aiplatform.googleapis.com"
+            else
+              "https://#{location}-aiplatform.googleapis.com"
+            end
 
-        {:ok,
-         "#{host}/v1/projects/#{project_id}/locations/#{location}/publishers/google/models/#{model}#{action}"}
+          url =
+            "#{host}/v1/projects/#{project_id}/locations/#{location}/publishers/google/models/#{model}#{action}"
+
+          case Security.validate_upstream_url(url) do
+            :ok -> {:ok, url}
+            {:error, reason} -> {:error, {:config_error, "invalid vertex endpoint (#{reason})"}}
+          end
+        else
+          {:error, reason} ->
+            {:error, {:config_error, "invalid vertex endpoint (#{reason})"}}
+        end
     end
   end
+
+  defp validate_optional_host_segment(nil), do: :ok
+  defp validate_optional_host_segment(value), do: Security.validate_host_segment(value)
 
   defp fetch_access_token(%{access_token: token}) when is_binary(token) and token != "" do
     {:ok, token}
@@ -639,7 +669,8 @@ defmodule Waarn.Provider.Vertex do
       finch: [name: Waarn.Finch],
       headers: headers,
       receive_timeout: 120_000,
-      retry: false
+      retry: false,
+      redirect: false
     ] ++ extra
   end
 

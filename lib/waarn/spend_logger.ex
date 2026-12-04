@@ -9,6 +9,28 @@ defmodule Waarn.SpendLogger do
   @table :waarn_spend_logs_buffer
   @flush_interval_ms 2_000
   @max_recent_logs 500
+  @max_pending_logs 10_000
+  @batch_size 500
+  @insert_columns [
+    :id,
+    :request_id,
+    :api_key_id,
+    :team_id,
+    :organization_id,
+    :user_id,
+    :model_name,
+    :provider,
+    :agent_harness,
+    :agent_version,
+    :prompt_tokens,
+    :completion_tokens,
+    :total_tokens,
+    :spend_usd,
+    :latency_ms,
+    :status,
+    :error_detail,
+    :inserted_at
+  ]
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -18,7 +40,13 @@ defmodule Waarn.SpendLogger do
   def init(_opts) do
     :ets.new(@table, [:named_table, :public, :ordered_set, read_concurrency: true])
     schedule_flush()
-    {:ok, %{pending: []}}
+    {:ok, %{pending: [], pending_count: 0}, {:continue, :hydrate}}
+  end
+
+  @impl true
+  def handle_continue(:hydrate, state) do
+    hydrate_from_repo()
+    {:noreply, state}
   end
 
   def log(entry) when is_map(entry) do
@@ -93,11 +121,32 @@ defmodule Waarn.SpendLogger do
     end
   end
 
-  def list_recent(limit \\ 50) do
-    :ets.tab2list(@table)
-    |> Enum.reverse()
-    |> Enum.take(limit)
-    |> Enum.map(fn {_key, entry} -> entry end)
+  def list_recent(limit \\ 50) when is_integer(limit) and limit >= 0 do
+    take_recent_from_ets(:ets.last(@table), limit, [])
+  end
+
+  defp take_recent_from_ets(_key, 0, acc), do: Enum.reverse(acc)
+  defp take_recent_from_ets(:"$end_of_table", _remaining, acc), do: Enum.reverse(acc)
+
+  defp take_recent_from_ets(key, remaining, acc) do
+    next_acc =
+      case :ets.lookup(@table, key) do
+        [{^key, entry}] -> [entry | acc]
+        _ -> acc
+      end
+
+    take_recent_from_ets(:ets.prev(@table, key), remaining - 1, next_acc)
+  end
+
+  defp reduce_ets_entries(acc, fun) do
+    do_reduce_ets(:ets.select(@table, [{{:_, :"$1"}, [], [:"$1"]}], 100), acc, fun)
+  end
+
+  defp do_reduce_ets(:"$end_of_table", acc, _fun), do: acc
+
+  defp do_reduce_ets({entries, continuation}, acc, fun) do
+    next_acc = Enum.reduce(entries, acc, fun)
+    do_reduce_ets(:ets.select(continuation), next_acc, fun)
   end
 
   def summary do
@@ -123,8 +172,6 @@ defmodule Waarn.SpendLogger do
       empty_query_result(filters.per_page)
     else
       if Process.whereis(Waarn.Repo) != nil do
-        flush_now()
-
         case query_repo(filters) do
           {:ok, result} ->
             result
@@ -150,8 +197,6 @@ defmodule Waarn.SpendLogger do
   defp fetch_daily_by_user(users, from, to, scope) do
     result =
       if Process.whereis(Waarn.Repo) do
-        flush_now()
-
         SpendLogs.summarize_daily_by_user(
           user_ids: Enum.map(Map.keys(users), &Ecto.UUID.dump!/1),
           organization_id: organization_param(scope),
@@ -178,9 +223,7 @@ defmodule Waarn.SpendLogger do
   end
 
   defp daily_by_user_ets(users, from, to, scope) do
-    @table
-    |> :ets.tab2list()
-    |> Enum.reduce(%{}, fn {_seq, entry}, rows ->
+    reduce_ets_entries(%{}, fn entry, rows ->
       date =
         entry.inserted_at
         |> DateTime.to_unix(:microsecond)
@@ -260,15 +303,22 @@ defmodule Waarn.SpendLogger do
   end
 
   @impl true
-  def handle_cast({:enqueue, entry}, state) do
+  def handle_cast({:enqueue, entry}, %{pending_count: count} = state) do
     trim_recent()
-    {:noreply, %{state | pending: [entry | state.pending]}}
+
+    if count >= @max_pending_logs do
+      :telemetry.execute([:waarn, :spend_logger, :dropped], %{count: 1}, %{})
+      Logger.warning("spend_logs pending buffer full (#{@max_pending_logs}); dropping entry")
+      {:noreply, state}
+    else
+      {:noreply, %{state | pending: [entry | state.pending], pending_count: count + 1}}
+    end
   end
 
   @impl true
   def handle_call(:reset, _from, _state) do
     :ets.delete_all_objects(@table)
-    {:reply, :ok, %{pending: []}}
+    {:reply, :ok, %{pending: [], pending_count: 0}}
   end
 
   @impl true
@@ -278,8 +328,8 @@ defmodule Waarn.SpendLogger do
 
   @impl true
   def handle_call(:flush_now, _from, %{pending: pending} = state) do
-    flush_entries(pending)
-    {:reply, :ok, %{state | pending: []}}
+    remaining = flush_entries(pending)
+    {:reply, :ok, %{state | pending: remaining, pending_count: length(remaining)}}
   end
 
   @impl true
@@ -290,24 +340,41 @@ defmodule Waarn.SpendLogger do
 
   @impl true
   def handle_info(:flush, %{pending: pending} = state) do
-    flush_entries(pending)
+    remaining = flush_entries(pending)
     schedule_flush()
-    {:noreply, %{state | pending: []}}
+    {:noreply, %{state | pending: remaining, pending_count: length(remaining)}}
   end
 
   defp flush_entries(pending) do
     if Process.whereis(Waarn.Repo) != nil do
       pending
       |> Enum.reverse()
-      |> Enum.each(fn entry ->
-        try do
-          SpendLogs.insert_spend_log(dump_uuids(entry))
-        rescue
-          err ->
-            Logger.error("spend_logs flush failed: #{Exception.message(err)}")
-        end
-      end)
+      |> Enum.chunk_every(@batch_size)
+      |> Enum.flat_map(&insert_batch/1)
+      |> Enum.take(@max_pending_logs)
+      |> Enum.reverse()
+    else
+      []
     end
+  end
+
+  defp insert_batch(entries) do
+    rows = Enum.map(entries, &prepare_row/1)
+
+    try do
+      Waarn.Repo.insert_all("spend_logs", rows, on_conflict: :nothing)
+      []
+    rescue
+      err ->
+        Logger.error("spend_logs batch flush failed: #{Exception.message(err)}")
+        entries
+    end
+  end
+
+  defp prepare_row(entry) do
+    entry
+    |> dump_uuids()
+    |> Map.take(@insert_columns)
   end
 
   defp normalize_query_opts(opts) do
@@ -551,9 +618,9 @@ defmodule Waarn.SpendLogger do
     model_down = if filters.model, do: String.downcase(filters.model)
 
     matching =
-      :ets.tab2list(@table)
-      |> Enum.map(fn {_key, entry} -> entry end)
-      |> Enum.filter(&matches_filters?(&1, filters, model_down))
+      reduce_ets_entries([], fn entry, acc ->
+        if matches_filters?(entry, filters, model_down), do: [entry | acc], else: acc
+      end)
       |> Enum.sort_by(
         fn entry -> {DateTime.to_unix(entry.inserted_at, :microsecond), entry.id} end,
         :desc
@@ -685,11 +752,17 @@ defmodule Waarn.SpendLogger do
   defp to_float(_), do: 0.0
 
   defp trim_recent do
-    size = :ets.info(@table, :size)
+    case :ets.info(@table, :size) do
+      size when is_integer(size) and size > @max_recent_logs ->
+        first = :ets.first(@table)
 
-    if size > @max_recent_logs do
-      first = :ets.first(@table)
-      if first != :"$end_of_table", do: :ets.delete(@table, first)
+        if first != :"$end_of_table" do
+          :ets.delete(@table, first)
+          trim_recent()
+        end
+
+      _ ->
+        :ok
     end
   end
 

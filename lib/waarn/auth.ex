@@ -28,7 +28,13 @@ defmodule Waarn.Auth do
       write_concurrency: true
     ])
 
-    {:ok, %{}}
+    {:ok, %{}, {:continue, :hydrate}}
+  end
+
+  @impl true
+  def handle_continue(:hydrate, state) do
+    hydrate_from_repo()
+    {:noreply, state}
   end
 
   def reset do
@@ -158,10 +164,10 @@ defmodule Waarn.Auth do
 
   defp create_key(params, attrs, max_ttl) do
     now = DateTime.utc_now()
-    expires_at = parse_datetime(params["expires_at"])
     allowed_models = List.wrap(params["allowed_models"] || [])
 
-    with {:ok, max_budget_usd} <- parse_non_neg_float(params["max_budget_usd"]),
+    with {:ok, expires_at} <- parse_datetime(params["expires_at"], :invalid_expires_at),
+         {:ok, max_budget_usd} <- parse_non_neg_float(params["max_budget_usd"]),
          {:ok, rpm_limit} <- parse_non_neg_int(params["rpm_limit"]),
          {:ok, tpm_limit} <- parse_non_neg_int(params["tpm_limit"]),
          :ok <-
@@ -344,7 +350,9 @@ defmodule Waarn.Auth do
          {:ok, max_budget_usd} <-
            maybe_parse_non_neg_float(params, "max_budget_usd", record.max_budget_usd),
          {:ok, rpm_limit} <- maybe_parse_non_neg_int(params, "rpm_limit", record.rpm_limit),
-         {:ok, tpm_limit} <- maybe_parse_non_neg_int(params, "tpm_limit", record.tpm_limit) do
+         {:ok, tpm_limit} <- maybe_parse_non_neg_int(params, "tpm_limit", record.tpm_limit),
+         {:ok, expires_at} <-
+           maybe_parse_datetime(params, "expires_at", record.expires_at, :invalid_expires_at) do
       updated =
         record
         |> maybe_update(:organization_id, params, "organization_id", &blank_to_nil/1)
@@ -354,7 +362,7 @@ defmodule Waarn.Auth do
         |> Map.put(:max_budget_usd, max_budget_usd)
         |> Map.put(:rpm_limit, rpm_limit)
         |> Map.put(:tpm_limit, tpm_limit)
-        |> maybe_update(:expires_at, params, "expires_at", &parse_datetime/1)
+        |> Map.put(:expires_at, expires_at)
         |> Map.put(:updated_at, DateTime.utc_now())
 
       with :ok <- validate_key_update(record, updated),
@@ -583,7 +591,8 @@ defmodule Waarn.Auth do
 
   def create_organization(params) do
     with {:ok, max_budget_usd} <- parse_non_neg_float(params["max_budget_usd"]),
-         {:ok, max_sub_key_ttl_seconds} <- parse_sub_key_ttl(params) do
+         {:ok, max_sub_key_ttl_seconds} <- parse_sub_key_ttl(params),
+         {:ok, budget_reset_at} <- parse_datetime(params["budget_reset_at"], :invalid_datetime) do
       now = DateTime.utc_now()
 
       org = %{
@@ -591,7 +600,7 @@ defmodule Waarn.Auth do
         name: non_empty_string(params["name"], "default"),
         max_budget_usd: max_budget_usd,
         max_sub_key_ttl_seconds: max_sub_key_ttl_seconds,
-        budget_reset_at: parse_datetime(params["budget_reset_at"]),
+        budget_reset_at: budget_reset_at,
         inserted_at: now,
         updated_at: now
       }
@@ -614,13 +623,20 @@ defmodule Waarn.Auth do
         with {:ok, max_budget_usd} <-
                maybe_parse_non_neg_float(params, "max_budget_usd", org.max_budget_usd),
              {:ok, max_sub_key_ttl_seconds} <-
-               parse_sub_key_ttl(params, org[:max_sub_key_ttl_seconds]) do
+               parse_sub_key_ttl(params, org[:max_sub_key_ttl_seconds]),
+             {:ok, budget_reset_at} <-
+               maybe_parse_datetime(
+                 params,
+                 "budget_reset_at",
+                 org[:budget_reset_at],
+                 :invalid_datetime
+               ) do
           updated =
             org
             |> maybe_update(:name, params, "name", &non_empty_string(&1, org.name))
             |> Map.put(:max_budget_usd, max_budget_usd)
             |> Map.put(:max_sub_key_ttl_seconds, max_sub_key_ttl_seconds)
-            |> maybe_update(:budget_reset_at, params, "budget_reset_at", &parse_datetime/1)
+            |> Map.put(:budget_reset_at, budget_reset_at)
             |> Map.put(:updated_at, DateTime.utc_now())
 
           with :ok <- persist_sync(fn -> AuthQueries.update_organization(dump_uuids(updated)) end) do
@@ -660,12 +676,14 @@ defmodule Waarn.Auth do
     |> Enum.filter(&(&1.organization_id == id))
     |> Enum.each(fn team -> apply_remote_team_delete(team.id) end)
 
-    list_keys()
-    |> Enum.filter(&(&1.organization_id == id))
-    |> Enum.each(fn key ->
-      updated = %{key | organization_id: nil}
-      :ets.insert(@table, {{:key, key.key_hash}, updated})
-    end)
+    unless Waarn.KeySync.enabled?() do
+      list_keys()
+      |> Enum.filter(&(&1.organization_id == id))
+      |> Enum.each(fn key ->
+        updated = %{key | organization_id: nil}
+        :ets.insert(@table, {{:key, key.key_hash}, updated})
+      end)
+    end
 
     :ok
   end
@@ -767,11 +785,13 @@ defmodule Waarn.Auth do
       :ets.insert(@table, {{:user, user.id}, %{user | team_id: nil}})
     end)
 
-    list_keys()
-    |> Enum.filter(&(&1.team_id == id))
-    |> Enum.each(fn key ->
-      :ets.insert(@table, {{:key, key.key_hash}, %{key | team_id: nil}})
-    end)
+    unless Waarn.KeySync.enabled?() do
+      list_keys()
+      |> Enum.filter(&(&1.team_id == id))
+      |> Enum.each(fn key ->
+        :ets.insert(@table, {{:key, key.key_hash}, %{key | team_id: nil}})
+      end)
+    end
 
     :ok
   end
@@ -870,11 +890,13 @@ defmodule Waarn.Auth do
   def apply_remote_user_delete(id) do
     :ets.delete(@table, {:user, id})
 
-    list_keys()
-    |> Enum.filter(&(&1.user_id == id))
-    |> Enum.each(fn key ->
-      :ets.insert(@table, {{:key, key.key_hash}, %{key | user_id: nil}})
-    end)
+    unless Waarn.KeySync.enabled?() do
+      list_keys()
+      |> Enum.filter(&(&1.user_id == id))
+      |> Enum.each(fn key ->
+        :ets.insert(@table, {{:key, key.key_hash}, %{key | user_id: nil}})
+      end)
+    end
 
     :ok
   end
@@ -1137,15 +1159,30 @@ defmodule Waarn.Auth do
 
   defp parse_non_neg_float(_), do: {:error, :invalid_budget}
 
-  defp parse_datetime(nil), do: nil
-  defp parse_datetime(%DateTime{} = dt), do: dt
-
-  defp parse_datetime(str) when is_binary(str) do
-    case DateTime.from_iso8601(str) do
-      {:ok, dt, _} -> dt
-      _ -> nil
+  defp maybe_parse_datetime(params, key, fallback, error_reason) do
+    if Map.has_key?(params, key) do
+      parse_datetime(Map.get(params, key), error_reason)
+    else
+      {:ok, fallback}
     end
   end
 
-  defp parse_datetime(_), do: nil
+  defp parse_datetime(nil, _error_reason), do: {:ok, nil}
+  defp parse_datetime("", _error_reason), do: {:ok, nil}
+  defp parse_datetime(%DateTime{} = dt, _error_reason), do: {:ok, dt}
+
+  defp parse_datetime(str, error_reason) when is_binary(str) do
+    trimmed = String.trim(str)
+
+    if trimmed == "" do
+      {:ok, nil}
+    else
+      case DateTime.from_iso8601(trimmed) do
+        {:ok, dt, _} -> {:ok, dt}
+        _ -> {:error, error_reason}
+      end
+    end
+  end
+
+  defp parse_datetime(_, error_reason), do: {:error, error_reason}
 end

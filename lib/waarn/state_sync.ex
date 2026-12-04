@@ -11,6 +11,7 @@ defmodule Waarn.StateSync do
     "deployments" => :deployments,
     "settings" => :settings
   }
+  @ets_domains [:identities, :credentials]
   @poll_ms 2_000
 
   def enabled?, do: Waarn.KeySync.enabled?()
@@ -22,9 +23,20 @@ defmodule Waarn.StateSync do
   end
 
   def get(domain, fallback) do
-    case enabled?() && :persistent_term.get({__MODULE__, domain}, nil) do
-      snapshot when is_map(snapshot) -> snapshot
-      _ -> fallback.()
+    case fetch(domain) do
+      {:ok, snapshot} -> snapshot
+      :error -> fallback.()
+    end
+  end
+
+  def fetch(domain) do
+    if enabled?() and fresh?() do
+      case read_domain(domain) do
+        snapshot when is_map(snapshot) -> {:ok, snapshot}
+        _ -> :error
+      end
+    else
+      :error
     end
   end
 
@@ -109,7 +121,7 @@ defmodule Waarn.StateSync do
            {heads, changes}
          end) do
       {:ok, {heads, changes}} ->
-        for {domain, data} <- changes, do: :persistent_term.put({__MODULE__, domain}, data)
+        for {domain, data} <- changes, do: write_domain(domain, data)
         :ets.insert(__MODULE__, {:checked_at, checked_at})
         result = if changes == [], do: :unchanged, else: :snapshot
         {result, heads}
@@ -128,6 +140,27 @@ defmodule Waarn.StateSync do
   defp refresh_failed(revisions) do
     Logger.warning("durable cluster state refresh failed")
     {:error, revisions}
+  end
+
+  defp write_domain(domain, data) when domain in @ets_domains do
+    :ets.insert(__MODULE__, {{:domain, domain}, data})
+  end
+
+  defp write_domain(domain, data) do
+    :persistent_term.put({__MODULE__, domain}, data)
+  end
+
+  defp read_domain(domain) when domain in @ets_domains do
+    case :ets.lookup(__MODULE__, {:domain, domain}) do
+      [{{:domain, ^domain}, data}] -> data
+      _ -> nil
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
+  defp read_domain(domain) do
+    :persistent_term.get({__MODULE__, domain}, nil)
   end
 
   defp fresh? do

@@ -287,4 +287,190 @@ defmodule Waarn.SecurityTest do
 
     assert PIIRedaction.redact_sse_chunk(sse) =~ "[REDACTED_EMAIL]"
   end
+
+  test "blocks HTTP redirects, NXDOMAIN, reserved IP ranges, URL segment injection, and symlink traversal" do
+    Security.put_allow_private_upstreams(false)
+
+    assert {:error, :unresolvable_upstream_host} =
+             Security.validate_upstream_url("https://nonexistent.invalid/v1")
+
+    for blocked <- [
+          "https://192.0.2.1/v1",
+          "https://198.18.0.1/v1",
+          "https://198.51.100.1/v1",
+          "https://203.0.113.1/v1",
+          "https://[64:ff9b::1]/v1",
+          "https://[fec0::1]/v1",
+          "https://[2002::1]/v1",
+          "https://[2001::1]/v1"
+        ] do
+      assert {:error, :blocked_upstream_host} = Security.validate_upstream_url(blocked)
+    end
+
+    assert {:error, :blocked_upstream_host} =
+             Config.put_classifier_settings(%{
+               enabled: true,
+               api_base: "https://169.254.169.254",
+               routes: %{}
+             })
+
+    assert {:error, :invalid_credentials_path} =
+             Config.upsert_deployment(%{
+               "model_name" => "bad-cred-path",
+               "provider" => "vertex",
+               "model" => "gemini-2.5-flash",
+               "credentials_file" => "/etc/passwd"
+             })
+
+    assert {:error, :invalid_deployment_id} =
+             Config.upsert_deployment(%{
+               "id" => "not-a-uuid",
+               "model_name" => "bad-id",
+               "provider" => "openai",
+               "model" => "gpt-4o"
+             })
+
+    assert {:error, {:config_error, _}} =
+             Waarn.Provider.Vertex.chat_completion(
+               %{
+                 model_name: "v",
+                 model: "gemini-2.5-flash",
+                 project_id: "proj",
+                 location: "169.254.169.254#",
+                 access_token: "ya29.test"
+               },
+               %{"messages" => [%{"role" => "user", "content" => "hi"}]}
+             )
+
+    assert {:error, {:config_error, _}} =
+             Waarn.Provider.Bedrock.chat_completion(
+               %{
+                 model_name: "b",
+                 model: "anthropic.claude-3-haiku",
+                 region: "evil.example.com#",
+                 aws_access_key_id: "AKIA",
+                 aws_secret_access_key: "SECRET"
+               },
+               %{"messages" => [%{"role" => "user", "content" => "hi"}]}
+             )
+
+    tmp_dir = Path.join(System.tmp_dir!(), "waarn_sec_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp_dir)
+    link_path = Path.join(tmp_dir, "escape.json")
+    File.ln_s!("/etc/passwd", link_path)
+    prev_secrets_dir = Application.get_env(:waarn, :secrets_dir)
+    Application.put_env(:waarn, :secrets_dir, tmp_dir)
+
+    try do
+      assert {:error, :invalid_credentials_path} = Security.validate_credentials_path(link_path)
+    after
+      if prev_secrets_dir,
+        do: Application.put_env(:waarn, :secrets_dir, prev_secrets_dir),
+        else: Application.delete_env(:waarn, :secrets_dir)
+
+      File.rm_rf!(tmp_dir)
+    end
+
+    Security.put_allow_private_upstreams(true)
+    bypass = Bypass.open()
+
+    Bypass.expect_once(bypass, "POST", "/v1/chat/completions", fn conn ->
+      conn
+      |> Plug.Conn.put_resp_header("location", "http://169.254.169.254/latest/meta-data")
+      |> Plug.Conn.send_resp(302, "")
+    end)
+
+    assert {:error, {:upstream_error, 302, _}} =
+             Waarn.Provider.OpenAI.chat_completion(
+               %{
+                 model_name: "redir",
+                 model: "gpt-4o",
+                 api_base: "http://localhost:#{bypass.port}/v1",
+                 api_key: "sk-secret"
+               },
+               %{"model" => "redir", "messages" => [%{"role" => "user", "content" => "hi"}]}
+             )
+  end
+
+  test "rejects malformed expires_at, strips key_hash on generate_key, scopes metrics token, and enforces team rate limits" do
+    Auth.put_master_key("sk-admin")
+    Application.put_env(:waarn, :ops_metrics_token, "metrics-only-secret")
+
+    on_exit(fn -> Application.delete_env(:waarn, :ops_metrics_token) end)
+
+    assert {:error, :invalid_expires_at} = Auth.generate_key(%{"expires_at" => "2026-12-31"})
+
+    gen_conn =
+      build_conn()
+      |> Plug.Conn.put_req_header("authorization", "Bearer sk-admin")
+      |> Phoenix.ConnTest.dispatch(WaarnWeb.Endpoint, :post, "/key/generate", %{})
+
+    assert gen_conn.status == 200
+    assert Plug.Conn.get_resp_header(gen_conn, "cache-control") == ["no-store"]
+    body = Jason.decode!(gen_conn.resp_body)
+    refute Map.has_key?(body, "key_hash")
+
+    assert {:error, :invalid_expires_at} =
+             Auth.update_key(body["id"], %{"expires_at" => "not-a-date"})
+
+    metrics_conn =
+      build_conn()
+      |> Plug.Conn.put_req_header("authorization", "Bearer metrics-only-secret")
+      |> Phoenix.ConnTest.dispatch(WaarnWeb.OpsEndpoint, :get, "/metrics")
+
+    assert metrics_conn.status == 200
+
+    openapi_conn =
+      build_conn()
+      |> Plug.Conn.put_req_header("authorization", "Bearer metrics-only-secret")
+      |> Phoenix.ConnTest.dispatch(WaarnWeb.OpsEndpoint, :get, "/api/openapi")
+
+    assert openapi_conn.status == 401
+
+    {:ok, team} = Auth.create_team(%{"name" => "shared-team", "rpm_limit" => 2})
+    {:ok, k1} = Auth.generate_key(%{"team_id" => team.id})
+    {:ok, k2} = Auth.generate_key(%{"team_id" => team.id})
+
+    assert :ok = RateLimit.check_limits(k1)
+    assert :ok = RateLimit.check_limits(k2)
+    assert {:error, {:rate_limited, :rpm, _}} = RateLimit.check_limits(k1)
+  end
+
+  test "redacts PII split across SSE stream chunks and protects credential encryption key in persistent_term" do
+    state = PIIRedaction.new_stream_state()
+
+    make_chunk = fn text ->
+      "data: " <>
+        Jason.encode!(%{
+          "id" => "chatcmpl-1",
+          "choices" => [%{"index" => 0, "delta" => %{"content" => text}, "finish_reason" => nil}]
+        }) <> "\n\n"
+    end
+
+    {c1, state} = PIIRedaction.redact_sse_chunk(make_chunk.("SSN is 123"), state)
+    {c2, state} = PIIRedaction.redact_sse_chunk(make_chunk.("-45-"), state)
+    {c3, state} = PIIRedaction.redact_sse_chunk(make_chunk.("6789 done"), state)
+    {c4, _state} = PIIRedaction.redact_sse_chunk("data: [DONE]\n\n", state)
+
+    combined = Enum.join(c1 ++ c2 ++ c3 ++ c4, "")
+    assert combined =~ "[REDACTED_SSN]"
+    refute combined =~ "123-45-6789"
+
+    secret = "super-secret-kdf-key-#{System.unique_integer([:positive])}"
+    prev_enc = Application.get_env(:waarn, :encryption_key)
+    Application.put_env(:waarn, :encryption_key, secret)
+
+    try do
+      {:ok, _} =
+        Credentials.put_credential("enc-check", :openai, %{"api_key" => "sk-live-12345678"})
+
+      refute Enum.any?(:persistent_term.get(), fn {key, _val} ->
+               is_tuple(key) and tuple_size(key) == 3 and elem(key, 2) == secret
+             end)
+    after
+      if prev_enc,
+        do: Application.put_env(:waarn, :encryption_key, prev_enc),
+        else: Application.delete_env(:waarn, :encryption_key)
+    end
+  end
 end

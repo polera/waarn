@@ -2,6 +2,12 @@
 {{- $runtimeSecret := include "waarn.runtimeSecret" . -}}
 {{- $databaseCA := include "waarn.databaseCASecret" . -}}
 {{- $configMap := .Values.config.existingConfigMap -}}
+{{- $distTls := .Values.cluster.distributionTls -}}
+{{- $distTlsMountPath := trimSuffix "/" (default "/etc/waarn/dist-tls" $distTls.mountPath) -}}
+{{- $distTlsSecret := "" -}}
+{{- if $distTls.enabled -}}
+{{- $distTlsSecret = required "Set cluster.distributionTls.existingSecret when cluster.distributionTls.enabled is true" $distTls.existingSecret -}}
+{{- end -}}
 {{- if and .Values.postgresql.enabled (ne (include "cluster.namespace" .Subcharts.postgresql) .Release.Namespace) -}}
 {{- fail "Bundled PostgreSQL must share the waarn release namespace" -}}
 {{- end -}}
@@ -95,6 +101,10 @@ spec:
               value: dns
             - name: CLUSTER_DNS_QUERY
               value: {{ printf "%s-cluster.%s.svc.%s." $name .Release.Namespace (trimSuffix "." .Values.clusterDomain) | quote }}
+            {{- if $distTls.enabled }}
+            - name: ERL_FLAGS
+              value: {{ printf "-proto_dist inet_tls -ssl_dist_opt server_certfile %s/tls.crt server_keyfile %s/tls.key server_cacertfile %s/ca.crt server_verify verify_peer server_fail_if_no_peer_cert true client_certfile %s/tls.crt client_keyfile %s/tls.key client_cacertfile %s/ca.crt client_verify verify_peer" $distTlsMountPath $distTlsMountPath $distTlsMountPath $distTlsMountPath $distTlsMountPath $distTlsMountPath | quote }}
+            {{- end }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -190,6 +200,11 @@ spec:
               mountPath: /etc/waarn/tls
               readOnly: true
             {{- end }}
+            {{- if $distTls.enabled }}
+            - name: dist-tls
+              mountPath: {{ $distTlsMountPath | quote }}
+              readOnly: true
+            {{- end }}
             {{- if $databaseCA }}
             - name: database-ca
               mountPath: /etc/waarn/postgresql
@@ -215,6 +230,18 @@ spec:
                 path: tls.crt
               - key: tls.key
                 path: tls.key
+        {{- end }}
+        {{- if $distTls.enabled }}
+        - name: dist-tls
+          secret:
+            secretName: {{ $distTlsSecret | quote }}
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+              - key: ca.crt
+                path: ca.crt
         {{- end }}
         {{- if $databaseCA }}
         - name: database-ca

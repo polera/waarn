@@ -3,14 +3,13 @@ defmodule Waarn.Provider.Bedrock do
 
   @impl true
   def chat_completion(deployment, params) do
-    with {:ok, creds} <- aws_credentials(deployment) do
-      url =
-        bedrock_url(
-          deployment,
-          "/model/#{URI.encode(deployment.model, &URI.char_unreserved?/1)}/converse",
-          creds.region
-        )
-
+    with {:ok, creds} <- aws_credentials(deployment),
+         {:ok, url} <-
+           bedrock_url(
+             deployment,
+             "/model/#{URI.encode(deployment.model, &URI.char_unreserved?/1)}/converse",
+             creds.region
+           ) do
       body = translate_converse_request(params)
       raw_body = Jason.encode!(body)
 
@@ -63,14 +62,13 @@ defmodule Waarn.Provider.Bedrock do
 
   @impl true
   def embeddings(deployment, params) do
-    with {:ok, creds} <- aws_credentials(deployment) do
-      url =
-        bedrock_url(
-          deployment,
-          "/model/#{URI.encode(deployment.model, &URI.char_unreserved?/1)}/invoke",
-          creds.region
-        )
-
+    with {:ok, creds} <- aws_credentials(deployment),
+         {:ok, url} <-
+           bedrock_url(
+             deployment,
+             "/model/#{URI.encode(deployment.model, &URI.char_unreserved?/1)}/invoke",
+             creds.region
+           ) do
       input_text = normalize_embedding_input(params["input"])
       raw_body = Jason.encode!(%{"inputText" => input_text})
 
@@ -310,12 +308,13 @@ defmodule Waarn.Provider.Bedrock do
       |> Map.get(:headers, %{})
       |> Enum.map(fn {k, v} -> {to_string(k), to_string(v)} end)
 
-    Req.post(url,
+    Waarn.Security.pinned_post(url,
       finch: [name: Waarn.Finch],
       headers: signed_headers ++ custom_headers,
       body: raw_body,
       receive_timeout: 120_000,
-      retry: false
+      retry: false,
+      redirect: false
     )
   end
 
@@ -427,10 +426,22 @@ defmodule Waarn.Provider.Bedrock do
   defp bedrock_url(deployment, path, region) do
     case blank_to_nil(deployment[:api_base]) do
       nil ->
-        "https://bedrock-runtime.#{region}.amazonaws.com" <> path
+        with :ok <- Waarn.Security.validate_host_segment(region),
+             url = "https://bedrock-runtime.#{region}.amazonaws.com" <> path,
+             :ok <- Waarn.Security.validate_upstream_url(url) do
+          {:ok, url}
+        else
+          {:error, reason} ->
+            {:error, {:config_error, "invalid bedrock endpoint (#{reason})"}}
+        end
 
       custom ->
-        String.trim_trailing(custom, "/") <> path
+        url = String.trim_trailing(custom, "/") <> path
+
+        case Waarn.Security.validate_upstream_url(url) do
+          :ok -> {:ok, url}
+          {:error, reason} -> {:error, {:config_error, "invalid bedrock endpoint (#{reason})"}}
+        end
     end
   end
 

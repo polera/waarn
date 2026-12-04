@@ -5,6 +5,8 @@ defmodule WaarnWeb.DashboardLive do
   alias Waarn.Router.DeploymentTracker
   alias WaarnWeb.SpendFilters
 
+  @spend_refresh_interval_ms 1_000
+
   @impl true
   def mount(_params, _session, socket) do
     if connected?(socket) do
@@ -20,7 +22,9 @@ defmodule WaarnWeb.DashboardLive do
      |> assign(
        active_tab: :dashboard,
        filters: SpendFilters.parse_params(%{}),
-       expanded_errors: MapSet.new()
+       expanded_errors: MapSet.new(),
+       spend_refresh_cooldown: false,
+       spend_refresh_dirty: false
      )
      |> load_dashboard()}
   end
@@ -72,8 +76,30 @@ defmodule WaarnWeb.DashboardLive do
   end
 
   @impl true
+  def handle_info({:spend_logged, _entry}, %{assigns: %{spend_refresh_cooldown: true}} = socket) do
+    {:noreply, assign(socket, spend_refresh_dirty: true)}
+  end
+
   def handle_info({:spend_logged, _entry}, socket) do
-    {:noreply, load_dashboard(socket)}
+    Process.send_after(self(), :spend_refresh_cooldown, @spend_refresh_interval_ms)
+
+    {:noreply,
+     socket
+     |> assign(spend_refresh_cooldown: true, spend_refresh_dirty: false)
+     |> load_dashboard()}
+  end
+
+  def handle_info(:spend_refresh_cooldown, %{assigns: %{spend_refresh_dirty: true}} = socket) do
+    Process.send_after(self(), :spend_refresh_cooldown, @spend_refresh_interval_ms)
+
+    {:noreply,
+     socket
+     |> assign(spend_refresh_cooldown: true, spend_refresh_dirty: false)
+     |> load_dashboard()}
+  end
+
+  def handle_info(:spend_refresh_cooldown, socket) do
+    {:noreply, assign(socket, spend_refresh_cooldown: false, spend_refresh_dirty: false)}
   end
 
   @impl true

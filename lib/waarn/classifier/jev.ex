@@ -26,10 +26,11 @@ defmodule Waarn.Classifier.Jev do
             headers: [{"authorization", "Bearer #{api_key}"}],
             json: body,
             receive_timeout: timeout_ms,
-            retry: false
+            retry: false,
+            redirect: false
           ]
 
-          case Req.post(url, req_opts) do
+          case Waarn.Security.pinned_post(url, req_opts) do
             {:ok, %Req.Response{status: status, body: resp_body}} when status in 200..299 ->
               parse_response(resp_body, route)
 

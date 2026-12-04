@@ -64,11 +64,12 @@ WHERE user_id IS NOT NULL
 GROUP BY user_id;
 
 -- name: sum_spend_all_orgs
-SELECT k.organization_id, COALESCE(SUM(s.spend_usd), 0) AS total_spend_usd
+SELECT s.organization_id, COALESCE(SUM(s.spend_usd), 0) AS total_spend_usd
 FROM spend_logs s
-JOIN api_keys k ON s.api_key_id = k.id
-WHERE k.organization_id IS NOT NULL
-GROUP BY k.organization_id;
+LEFT JOIN organizations o ON o.id = s.organization_id
+WHERE s.organization_id IS NOT NULL
+  AND (o.budget_reset_at IS NULL OR s.inserted_at >= o.budget_reset_at)
+GROUP BY s.organization_id;
 
 -- name: list_spend_logs
 SELECT

@@ -2,6 +2,7 @@ defmodule WaarnWeb.SessionController do
   use Phoenix.Controller, formats: [:html]
 
   alias Waarn.{Audit, Auth, RateLimit}
+  alias WaarnWeb.RemoteIp
 
   def new(conn, _params) do
     cond do
@@ -19,7 +20,7 @@ defmodule WaarnWeb.SessionController do
   end
 
   def create(conn, %{"master_key" => key}) do
-    client_ip = format_ip(conn.remote_ip)
+    client_ip = RemoteIp.client_ip(conn)
 
     case RateLimit.check_login_rate(client_ip) do
       {:error, {:rate_limited, :login, retry_after}} ->
@@ -86,7 +87,7 @@ defmodule WaarnWeb.SessionController do
   end
 
   def delete(conn, _params) do
-    Audit.log("admin.logout", %{ip: format_ip(conn.remote_ip)})
+    Audit.log("admin.logout", %{ip: RemoteIp.client_ip(conn)})
 
     conn
     |> configure_session(drop: true)
@@ -126,7 +127,4 @@ defmodule WaarnWeb.SessionController do
   end
 
   defp valid_admin_session?(conn), do: WaarnWeb.AdminAuth.valid_session?(get_session(conn))
-
-  defp format_ip(ip) when is_tuple(ip), do: ip |> :inet.ntoa() |> to_string()
-  defp format_ip(_), do: "unknown"
 end

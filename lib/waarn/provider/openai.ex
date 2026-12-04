@@ -9,7 +9,7 @@ defmodule Waarn.Provider.OpenAI do
     url = endpoint_url(deployment, "/chat/completions")
     body = params |> Map.put("model", deployment.model) |> Map.put("stream", false)
 
-    case Req.post(url, req_options(deployment, json: body)) do
+    case Waarn.Security.pinned_post(url, req_options(deployment, json: body)) do
       {:ok, %Req.Response{status: status, body: resp_body}} when status in 200..299 ->
         {:ok, rewrite_model(resp_body, deployment.model_name)}
 
@@ -62,7 +62,7 @@ defmodule Waarn.Provider.OpenAI do
       end
     end
 
-    case Req.post(url, req_options(deployment, json: body, into: into_fun)) do
+    case Waarn.Security.pinned_post(url, req_options(deployment, json: body, into: into_fun)) do
       {:ok, %Req.Response{status: status} = resp} when status in 200..299 ->
         {:ok, Req.Response.get_private(resp, :stream_acc, acc)}
 
@@ -80,7 +80,7 @@ defmodule Waarn.Provider.OpenAI do
     url = endpoint_url(deployment, "/embeddings")
     body = Map.put(params, "model", deployment.model)
 
-    case Req.post(url, req_options(deployment, json: body)) do
+    case Waarn.Security.pinned_post(url, req_options(deployment, json: body)) do
       {:ok, %Req.Response{status: status, body: resp_body}} when status in 200..299 ->
         {:ok, rewrite_model(resp_body, deployment.model_name)}
 
@@ -97,7 +97,7 @@ defmodule Waarn.Provider.OpenAI do
     url = endpoint_url(deployment, "/images/generations")
     body = Map.put(params, "model", deployment.model)
 
-    case Req.post(url, req_options(deployment, json: body)) do
+    case Waarn.Security.pinned_post(url, req_options(deployment, json: body)) do
       {:ok, %Req.Response{status: status, body: resp_body}} when status in 200..299 ->
         {:ok, resp_body}
 
@@ -114,7 +114,7 @@ defmodule Waarn.Provider.OpenAI do
     url = endpoint_url(deployment, "/audio/speech")
     body = Map.put(params, "model", deployment.model)
 
-    case Req.post(url, req_options(deployment, json: body, decode_body: false)) do
+    case Waarn.Security.pinned_post(url, req_options(deployment, json: body, decode_body: false)) do
       {:ok, %Req.Response{status: status, body: resp_body} = resp} when status in 200..299 ->
         content_type =
           resp
@@ -136,7 +136,7 @@ defmodule Waarn.Provider.OpenAI do
     url = endpoint_url(deployment, "/audio/transcriptions")
 
     with {:ok, form} <- build_transcription_multipart(deployment.model, params) do
-      case Req.post(url, req_options(deployment, form_multipart: form)) do
+      case Waarn.Security.pinned_post(url, req_options(deployment, form_multipart: form)) do
         {:ok, %Req.Response{status: status, body: resp_body}} when status in 200..299 ->
           {:ok, if(is_map(resp_body), do: resp_body, else: %{"text" => resp_body})}
 
@@ -154,7 +154,7 @@ defmodule Waarn.Provider.OpenAI do
     url = endpoint_url(deployment, "/rerank")
     body = Map.put(params, "model", deployment.model)
 
-    case Req.post(url, req_options(deployment, json: body)) do
+    case Waarn.Security.pinned_post(url, req_options(deployment, json: body)) do
       {:ok, %Req.Response{status: status, body: resp_body}} when status in 200..299 ->
         {:ok, resp_body}
 
@@ -234,7 +234,8 @@ defmodule Waarn.Provider.OpenAI do
       finch: [name: Waarn.Finch],
       headers: headers,
       receive_timeout: 120_000,
-      retry: false
+      retry: false,
+      redirect: false
     ] ++ extra
   end
 

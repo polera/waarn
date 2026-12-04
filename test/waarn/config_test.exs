@@ -118,4 +118,49 @@ defmodule Waarn.ConfigTest do
     assert created.model == "google/gemini-4-neon"
     assert created.credential_name == "openrouter-default"
   end
+
+  test "serializes concurrent deployment and classifier route upserts without losing writes" do
+    prev_models = Config.list_models()
+    prev_classifier = Config.classifier_settings()
+
+    on_exit(fn ->
+      Config.put_models(prev_models)
+      Config.put_classifier_settings(prev_classifier)
+    end)
+
+    deployment_tasks =
+      for idx <- 1..20 do
+        Task.async(fn ->
+          Config.upsert_deployment(%{
+            "model_name" => "concurrent-model-#{idx}",
+            "provider" => "openai",
+            "model" => "gpt-4o-mini"
+          })
+        end)
+      end
+
+    assert Enum.all?(Task.await_many(deployment_tasks, 5_000), &match?({:ok, _}, &1))
+
+    for idx <- 1..20 do
+      assert {:ok, _} = Config.fetch_model("concurrent-model-#{idx}")
+    end
+
+    route_tasks =
+      for idx <- 1..20 do
+        Task.async(fn ->
+          Config.upsert_classifier_route("concurrent-route-#{idx}", %{
+            "default_model" => "concurrent-model-#{idx}",
+            "choices" => %{"fast" => "concurrent-model-#{idx}"}
+          })
+        end)
+      end
+
+    assert Enum.all?(Task.await_many(route_tasks, 5_000), &match?({:ok, _}, &1))
+
+    routes = Config.classifier_settings().routes
+
+    for idx <- 1..20 do
+      assert Map.has_key?(routes, "concurrent-route-#{idx}")
+    end
+  end
 end
