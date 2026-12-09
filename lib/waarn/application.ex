@@ -24,6 +24,7 @@ defmodule Waarn.Application do
           Waarn.SpendLogger,
           Waarn.Budget,
           Waarn.Config,
+          Waarn.Sink.Supervisor,
           Waarn.Cluster
         ] ++
         aws_iam_children() ++

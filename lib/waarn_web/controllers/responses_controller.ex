@@ -18,7 +18,7 @@ defmodule WaarnWeb.ResponsesController do
   def create(conn, params) do
     chat_params = to_chat_params(params)
 
-    opts = WaarnWeb.ProxyRequest.opts(conn)
+    opts = WaarnWeb.ProxyRequest.opts(conn, :openai_responses)
 
     case Waarn.Router.chat_completion(chat_params, opts) do
       {:ok, chat_resp} ->

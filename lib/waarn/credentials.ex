@@ -74,7 +74,7 @@ defmodule Waarn.Credentials do
   end
 
   defp do_put_credential(name, provider, secrets) do
-    clean_secrets = normalize_secrets(secrets)
+    clean_secrets = finalize_secrets(%{}, normalize_secrets(secrets))
 
     with :ok <- validate_secret_paths(clean_secrets) do
       now = DateTime.utc_now()
@@ -122,7 +122,7 @@ defmodule Waarn.Credentials do
         incoming = normalize_secrets(secrets)
 
         with :ok <- validate_secret_paths(incoming) do
-          merged_secrets = Map.merge(existing.secrets, incoming)
+          merged_secrets = finalize_secrets(existing.secrets, incoming)
           now = DateTime.utc_now()
           preview = build_preview(merged_secrets)
           encrypted = encrypt(Jason.encode!(merged_secrets))
@@ -178,11 +178,32 @@ defmodule Waarn.Credentials do
     |> Map.put(:encrypted_payload, encrypted)
   end
 
+  @provider_types ["openai", "vertex", "anthropic", "bedrock", "openrouter", "jev"]
+  @sink_types ["kafka"]
+
+  def provider_types, do: @provider_types
+
+  def sink_types, do: @sink_types
+
+  def sink_provider?(provider) when is_binary(provider), do: provider in @sink_types
+  def sink_provider?(provider) when is_atom(provider), do: Atom.to_string(provider) in @sink_types
+  def sink_provider?(_), do: false
+
   def list_credentials do
     Waarn.StateSync.get(:credentials, fn -> Map.new(:ets.tab2list(@table)) end)
     |> Map.values()
     |> Enum.map(&public_view/1)
     |> Enum.sort_by(& &1.name)
+  end
+
+  def list_provider_credentials do
+    list_credentials()
+    |> Enum.reject(&sink_provider?(&1.provider))
+  end
+
+  def list_sink_credentials do
+    list_credentials()
+    |> Enum.filter(&sink_provider?(&1.provider))
   end
 
   def fetch_secrets(nil), do: :error
@@ -347,24 +368,58 @@ defmodule Waarn.Credentials do
       "aws_secret_access_key" => :aws_secret_access_key,
       "aws_session_token" => :aws_session_token,
       "credentials_file" => :credentials_file,
-      "access_token" => :access_token
+      "access_token" => :access_token,
+      "auth_mode" => :auth_mode,
+      "sasl_mechanism" => :sasl_mechanism,
+      "sasl_username" => :sasl_username,
+      "sasl_password" => :sasl_password
     }
 
     Enum.reduce(map, %{}, fn {k, v}, acc ->
       key_str = to_string(k)
 
       case Map.fetch(allowed, key_str) do
-        {:ok, atom_key} when is_binary(v) and v != "" -> Map.put(acc, atom_key, v)
-        _ -> acc
+        {:ok, :auth_mode} when v in ["sts", "wif", "static"] ->
+          Map.put(acc, :auth_mode, v)
+
+        {:ok, atom_key} when atom_key != :auth_mode and is_binary(v) and v != "" ->
+          Map.put(acc, atom_key, v)
+
+        _ ->
+          acc
       end
     end)
   end
+
+  defp finalize_secrets(_existing, %{auth_mode: mode}) when mode in ["sts", "wif"] do
+    %{auth_mode: mode}
+  end
+
+  defp finalize_secrets(existing, %{auth_mode: "static"} = incoming) do
+    existing
+    |> Map.delete(:auth_mode)
+    |> Map.merge(Map.delete(incoming, :auth_mode))
+  end
+
+  defp finalize_secrets(existing, incoming) do
+    if map_size(incoming) > 0 do
+      existing
+      |> Map.delete(:auth_mode)
+      |> Map.merge(incoming)
+    else
+      existing
+    end
+  end
+
+  defp build_preview(%{auth_mode: "sts"}), do: "AWS STS / IAM Role"
+  defp build_preview(%{auth_mode: "wif"}), do: "GCP WIF / ADC"
 
   defp build_preview(secrets) do
     sample =
       secrets[:api_key] ||
         secrets[:aws_access_key_id] ||
         secrets[:access_token] ||
+        secrets[:sasl_username] ||
         secrets[:credentials_file] ||
         ""
 
@@ -379,6 +434,7 @@ defmodule Waarn.Credentials do
       id: record.id,
       name: record.name,
       provider: record.provider,
+      auth_mode: Map.get(record.secrets, :auth_mode),
       key_preview: record.key_preview,
       updated_at: record.updated_at
     }

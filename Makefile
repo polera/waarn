@@ -3,7 +3,7 @@ COMPOSE_TOOL ?= podman-compose
 HELM ?= helm
 HELM_CHART := charts/waarn
 
-.PHONY: bootstrap deps deps-update compile test format format-check audit check migrate run build-image up down helm-deps helm-lint helm-test site-build site-serve clean
+.PHONY: bootstrap deps deps-update compile proto test format format-check audit check migrate run build-image up down helm-deps helm-lint helm-test site-build site-serve clean
 
 deps:
 	mix deps.get
@@ -16,10 +16,13 @@ bootstrap:
 	mix local.rebar --force --if-missing
 	$(MAKE) deps
 	$(MAKE) compile
-	@echo 'Run make run for local development, or make up for the container stack with Postgres and Valkey.'
+	@echo 'Run make run for local development, or make up for the container stack with Postgres, Valkey, and Kafka.'
 
 compile:
 	mix compile --warnings-as-errors
+
+proto:
+	protoc --elixir_out=lib/waarn/sink/proto -I priv/protos priv/protos/waarn/sink/v1/prompt_response.proto
 
 test:
 	mix test

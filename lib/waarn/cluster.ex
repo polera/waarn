@@ -138,6 +138,10 @@ defmodule Waarn.Cluster do
     Config.apply_remote_classifier_settings(Map.merge(Config.classifier_settings(), settings))
   end
 
+  defp apply_event({:sinks, sinks}) do
+    Config.apply_remote_sinks(sinks)
+  end
+
   defp apply_event({:credential_upsert, record}) do
     Credentials.apply_remote_upsert(record)
   end
@@ -165,6 +169,7 @@ defmodule Waarn.Cluster do
       :cache_settings,
       :guardrails,
       :classifier_settings,
+      :sinks,
       :credential_upsert,
       :credential_delete
     ]

@@ -70,6 +70,11 @@ defmodule WaarnWeb.Router do
     post "/credentials/set", AdminController, :set_credential
     get "/credentials/list", AdminController, :list_credentials
     post "/credentials/delete", AdminController, :delete_credential
+
+    get "/sink/list", AdminController, :list_sinks
+    get "/sink/info", AdminController, :sink_info
+    post "/sink/set", AdminController, :set_sink
+    post "/sink/delete", AdminController, :delete_sink
   end
 
   scope "/", WaarnWeb do

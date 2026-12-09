@@ -1099,6 +1099,113 @@ defmodule WaarnWeb.AdminUITest do
     assert Credentials.list_credentials() == []
   end
 
+  test "supports AWS STS and GCP WIF federated credentials in SettingsLive", %{conn: conn} do
+    {:ok, view, _html} = live(conn, "/settings")
+
+    refute has_element?(view, "#cred-use-federated")
+
+    view
+    |> form("#cred-form-new", %{"provider" => "bedrock"})
+    |> render_change()
+
+    assert has_element?(view, "#cred-use-federated")
+    assert has_element?(view, "#cred-form-new input[name='aws_access_key_id']")
+
+    view
+    |> form("#cred-form-new", %{"provider" => "bedrock", "use_federated_auth" => "true"})
+    |> render_change()
+
+    refute has_element?(view, "#cred-form-new input[name='aws_access_key_id']")
+    refute has_element?(view, "#cred-form-new input[name='aws_secret_access_key']")
+
+    html =
+      view
+      |> form("#cred-form-new", %{
+        "name" => "bedrock-sts",
+        "provider" => "bedrock",
+        "use_federated_auth" => "true"
+      })
+      |> render_submit()
+
+    assert html =~ "AWS STS / IAM Role"
+    assert {:ok, %{auth_mode: "sts"}} = Credentials.fetch_secrets("bedrock-sts")
+
+    view
+    |> form("#cred-form-new", %{"provider" => "vertex"})
+    |> render_change()
+
+    assert has_element?(view, "#cred-use-federated")
+    assert has_element?(view, "#cred-form-new input[name='credentials_file']")
+
+    view
+    |> form("#cred-form-new", %{"provider" => "vertex", "use_federated_auth" => "true"})
+    |> render_change()
+
+    refute has_element?(view, "#cred-form-new input[name='credentials_file']")
+    refute has_element?(view, "#cred-form-new input[name='access_token']")
+
+    html =
+      view
+      |> form("#cred-form-new", %{
+        "name" => "vertex-wif",
+        "provider" => "vertex",
+        "use_federated_auth" => "true"
+      })
+      |> render_submit()
+
+    assert html =~ "GCP WIF / ADC"
+    assert {:ok, %{auth_mode: "wif"}} = Credentials.fetch_secrets("vertex-wif")
+
+    view
+    |> element("button[phx-click='edit_credential'][phx-value-name='bedrock-sts']")
+    |> render_click()
+
+    assert has_element?(view, "#cred-use-federated[checked]")
+    refute has_element?(view, "#cred-form-bedrock-sts input[name='aws_access_key_id']")
+
+    view
+    |> form("#cred-form-bedrock-sts", %{"provider" => "bedrock", "use_federated_auth" => "false"})
+    |> render_change()
+
+    assert has_element?(view, "#cred-form-bedrock-sts input[name='aws_access_key_id']")
+
+    view
+    |> form("#cred-form-bedrock-sts", %{
+      "name" => "bedrock-sts",
+      "provider" => "bedrock",
+      "use_federated_auth" => "false",
+      "aws_access_key_id" => "AKIAIOSFODNN7EXAMPLE",
+      "aws_secret_access_key" => "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    })
+    |> render_submit()
+
+    assert {:ok,
+            %{
+              aws_access_key_id: "AKIAIOSFODNN7EXAMPLE",
+              aws_secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+            }} = Credentials.fetch_secrets("bedrock-sts")
+
+    view
+    |> element("button[phx-click='edit_credential'][phx-value-name='bedrock-sts']")
+    |> render_click()
+
+    refute has_element?(view, "#cred-use-federated[checked]")
+
+    view
+    |> form("#cred-form-bedrock-sts", %{"provider" => "bedrock", "use_federated_auth" => "true"})
+    |> render_change()
+
+    view
+    |> form("#cred-form-bedrock-sts", %{
+      "name" => "bedrock-sts",
+      "provider" => "bedrock",
+      "use_federated_auth" => "true"
+    })
+    |> render_submit()
+
+    assert {:ok, %{auth_mode: "sts"}} = Credentials.fetch_secrets("bedrock-sts")
+  end
+
   test "updates router settings in ModelsLive and manages classifier routes in SettingsLive", %{
     conn: conn
   } do

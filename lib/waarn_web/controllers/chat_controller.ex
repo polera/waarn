@@ -36,7 +36,7 @@ defmodule WaarnWeb.ChatController do
         end
       end
 
-      opts = WaarnWeb.ProxyRequest.opts(conn)
+      opts = WaarnWeb.ProxyRequest.opts(conn, :openai_chat)
 
       case Waarn.Router.chat_completion_stream(params, %{conn: conn, usage: %{}}, on_chunk, opts) do
         {:ok, %{conn: final_conn}} ->
@@ -59,7 +59,7 @@ defmodule WaarnWeb.ChatController do
   end
 
   def create(conn, params) do
-    opts = WaarnWeb.ProxyRequest.opts(conn) ++ cache_opts(conn)
+    opts = WaarnWeb.ProxyRequest.opts(conn, :openai_chat) ++ cache_opts(conn)
 
     case Waarn.Router.chat_completion_with_meta(params, opts) do
       {:ok, response, meta} ->

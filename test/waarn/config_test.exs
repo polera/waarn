@@ -48,6 +48,46 @@ defmodule Waarn.ConfigTest do
     end
   end
 
+  test "waarn.yaml local-kafka sink respects WAARN_KAFKA_SINK_ENABLED and WAARN_KAFKA_SINK_FORMAT" do
+    prev_enabled = System.get_env("WAARN_KAFKA_SINK_ENABLED")
+    prev_format = System.get_env("WAARN_KAFKA_SINK_FORMAT")
+
+    on_exit(fn ->
+      if prev_enabled,
+        do: System.put_env("WAARN_KAFKA_SINK_ENABLED", prev_enabled),
+        else: System.delete_env("WAARN_KAFKA_SINK_ENABLED")
+
+      if prev_format,
+        do: System.put_env("WAARN_KAFKA_SINK_FORMAT", prev_format),
+        else: System.delete_env("WAARN_KAFKA_SINK_FORMAT")
+    end)
+
+    System.delete_env("WAARN_KAFKA_SINK_ENABLED")
+    System.delete_env("WAARN_KAFKA_SINK_FORMAT")
+
+    assert [
+             %{
+               name: "local-kafka",
+               type: :kafka,
+               enabled: false,
+               format: :protobuf,
+               brokers: ["kafka:9092"],
+               topic: "waarn.prompt_responses.v1"
+             }
+           ] = Config.load_sinks_from_file("waarn.yaml")
+
+    System.put_env("WAARN_KAFKA_SINK_ENABLED", "true")
+    System.put_env("WAARN_KAFKA_SINK_FORMAT", "json")
+
+    assert [
+             %{
+               name: "local-kafka",
+               enabled: true,
+               format: :json
+             }
+           ] = Config.load_sinks_from_file("waarn.yaml")
+  end
+
   test "merge_repo_deployments adds DB deployments, overrides YAML edits, and suppresses disabled ones" do
     yaml_edit_id = Ecto.UUID.generate()
     yaml_delete_id = Ecto.UUID.generate()

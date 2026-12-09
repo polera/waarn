@@ -1,8 +1,9 @@
 defmodule Waarn.Router do
-  alias Waarn.{Auth, Cache, Classifier, Config, Guardrail, Security}
+  alias Waarn.{Auth, Cache, Classifier, Config, Guardrail, Security, Sink}
   alias Waarn.Guardrail.PIIRedaction
   alias Waarn.Provider.{Anthropic, Bedrock, OpenAI, OpenRouter, Vertex}
   alias Waarn.Router.{Balancer, DeploymentTracker}
+  alias Waarn.Sink.StreamCapture
 
   @max_error_detail_bytes 1024
   @sensitive_fields ~w(api_key access_token aws_access_key_id aws_secret_access_key aws_session_token credentials_file)a
@@ -29,26 +30,96 @@ defmodule Waarn.Router do
 
   def chat_completion_with_meta(params, opts \\ []) do
     principal = Keyword.get(opts, :principal)
+    requested_model = Map.get(params, "model")
 
-    with {:ok, checked_params} <- Guardrail.run_pre(params),
-         {:ok, routed_params, classifier_meta} <- Classifier.resolve_model(checked_params, opts),
-         :ok <- Auth.authorize_model(principal, routed_params["model"]) do
-      case Cache.get(:chat_completions, routed_params, opts) do
-        {:hit, cached} ->
-          {:ok, cached, %{cache_status: "HIT", classifier_meta: classifier_meta}}
+    case Guardrail.run_pre(params) do
+      {:error, {:guardrail_blocked, message} = reason} ->
+        emit_sink_event(:chat_completions, %{
+          params: params,
+          requested_model: requested_model,
+          status: :guardrail_blocked,
+          error_detail: message,
+          opts: opts
+        })
 
-        cache_state ->
-          cache_status = if(cache_state == :miss, do: "MISS", else: nil)
+        {:error, reason}
 
-          with {:ok, resp} <-
-                 dispatch(routed_params, :chat_completions, opts, fn mod, deployment ->
-                   mod.chat_completion(deployment, routed_params)
-                 end),
-               {:ok, final_resp} <- Guardrail.run_post(resp) do
-            Cache.put(:chat_completions, routed_params, final_resp, opts)
-            {:ok, final_resp, %{cache_status: cache_status, classifier_meta: classifier_meta}}
+      {:ok, checked_params} ->
+        with {:ok, routed_params, classifier_meta} <-
+               Classifier.resolve_model(checked_params, opts),
+             :ok <- Auth.authorize_model(principal, routed_params["model"]) do
+          case Cache.get(:chat_completions, routed_params, opts) do
+            {:hit, cached} ->
+              emit_sink_event(:chat_completions, %{
+                params: routed_params,
+                requested_model: requested_model,
+                response: cached,
+                status: :ok,
+                cached: true,
+                classifier_meta: classifier_meta,
+                opts: opts
+              })
+
+              {:ok, cached, %{cache_status: "HIT", classifier_meta: classifier_meta}}
+
+            cache_state ->
+              cache_status = if(cache_state == :miss, do: "MISS", else: nil)
+
+              case dispatch(routed_params, :chat_completions, opts, fn mod, deployment ->
+                     mod.chat_completion(deployment, routed_params)
+                   end) do
+                {:ok, resp} ->
+                  dispatch_meta = Process.delete(:waarn_last_dispatch)
+
+                  case Guardrail.run_post(resp) do
+                    {:ok, final_resp} ->
+                      Cache.put(:chat_completions, routed_params, final_resp, opts)
+
+                      emit_sink_event(:chat_completions, %{
+                        params: routed_params,
+                        requested_model: requested_model,
+                        response: final_resp,
+                        status: :ok,
+                        cached: false,
+                        classifier_meta: classifier_meta,
+                        dispatch_meta: dispatch_meta,
+                        opts: opts
+                      })
+
+                      {:ok, final_resp,
+                       %{cache_status: cache_status, classifier_meta: classifier_meta}}
+
+                    {:error, {:guardrail_blocked, message} = reason} ->
+                      emit_sink_event(:chat_completions, %{
+                        params: routed_params,
+                        requested_model: requested_model,
+                        status: :guardrail_blocked,
+                        error_detail: message,
+                        classifier_meta: classifier_meta,
+                        dispatch_meta: dispatch_meta,
+                        opts: opts
+                      })
+
+                      {:error, reason}
+                  end
+
+                {:error, reason} ->
+                  dispatch_meta = Process.delete(:waarn_last_dispatch)
+
+                  emit_sink_event(:chat_completions, %{
+                    params: routed_params,
+                    requested_model: requested_model,
+                    status: :error,
+                    error_detail: dispatch_error_detail(dispatch_meta, reason),
+                    classifier_meta: classifier_meta,
+                    dispatch_meta: dispatch_meta,
+                    opts: opts
+                  })
+
+                  {:error, reason}
+              end
           end
-      end
+        end
     end
   end
 
@@ -62,54 +133,131 @@ defmodule Waarn.Router do
   def chat_completion_stream_with_meta(params, acc, on_chunk, opts \\ [])
       when is_function(on_chunk, 2) do
     principal = Keyword.get(opts, :principal)
+    requested_model = Map.get(params, "model")
 
-    with {:ok, checked_params} <- Guardrail.run_pre(params),
-         {:ok, routed_params, classifier_meta} <- Classifier.resolve_model(checked_params, opts),
-         :ok <- Auth.authorize_model(principal, routed_params["model"]) do
-      meta = %{cache_status: nil, classifier_meta: classifier_meta}
+    case Guardrail.run_pre(params) do
+      {:error, {:guardrail_blocked, message} = reason} ->
+        emit_sink_event(:chat_completions_stream, %{
+          params: params,
+          requested_model: requested_model,
+          stream: true,
+          status: :guardrail_blocked,
+          error_detail: message,
+          opts: opts
+        })
 
-      if stream_pii_redaction_enabled?() do
-        wrapped_chunk = fn chunk, {user_acc, pii_state} ->
-          {chunks, next_pii_state} = PIIRedaction.redact_sse_chunk(chunk, pii_state)
+        {:error, reason}
 
-          next_user_acc =
-            Enum.reduce(chunks, user_acc, fn emitted, acc_in ->
-              on_chunk.(emitted, acc_in)
-            end)
+      {:ok, checked_params} ->
+        with {:ok, routed_params, classifier_meta} <-
+               Classifier.resolve_model(checked_params, opts),
+             :ok <- Auth.authorize_model(principal, routed_params["model"]) do
+          meta = %{cache_status: nil, classifier_meta: classifier_meta}
+          capture_enabled = Sink.enabled_for?(:chat_completions_stream)
 
-          {next_user_acc, next_pii_state}
-        end
+          {stream_acc, stream_on_chunk} =
+            if capture_enabled do
+              capture_state = StreamCapture.new(Sink.max_capture_bytes(:chat_completions_stream))
 
-        case dispatch(routed_params, :chat_completions_stream, opts, fn mod, deployment ->
-               mod.chat_completion_stream(
-                 deployment,
-                 routed_params,
-                 {acc, PIIRedaction.new_stream_state()},
-                 wrapped_chunk
-               )
-             end) do
-          {:ok, {final_user_acc, pii_state}} ->
-            {remaining_chunks, _} = PIIRedaction.flush_stream_state(pii_state)
+              wrapped = fn chunk, {user_acc, cap_state} ->
+                next_cap = StreamCapture.ingest(cap_state, chunk)
 
-            flushed_acc =
-              Enum.reduce(remaining_chunks, final_user_acc, fn emitted, acc_in ->
-                on_chunk.(emitted, acc_in)
+                case on_chunk.(chunk, user_acc) do
+                  {:ok, next_user_acc} -> {:ok, {next_user_acc, next_cap}}
+                  {:error, reason} -> {:error, reason}
+                end
+              end
+
+              {{acc, capture_state}, wrapped}
+            else
+              {acc, on_chunk}
+            end
+
+          result =
+            if stream_pii_redaction_enabled?() do
+              wrapped_pii = fn chunk, {inner_acc, pii_state} ->
+                {chunks, next_pii_state} = PIIRedaction.redact_sse_chunk(chunk, pii_state)
+
+                case reduce_stream_chunks(chunks, inner_acc, stream_on_chunk) do
+                  {:ok, next_inner_acc} -> {:ok, {next_inner_acc, next_pii_state}}
+                  {:error, reason} -> {:error, reason}
+                end
+              end
+
+              case dispatch(routed_params, :chat_completions_stream, opts, fn mod, deployment ->
+                     mod.chat_completion_stream(
+                       deployment,
+                       routed_params,
+                       {stream_acc, PIIRedaction.new_stream_state()},
+                       wrapped_pii
+                     )
+                   end) do
+                {:ok, {final_inner_acc, pii_state}} ->
+                  {remaining_chunks, _} = PIIRedaction.flush_stream_state(pii_state)
+
+                  case reduce_stream_chunks(remaining_chunks, final_inner_acc, stream_on_chunk) do
+                    {:ok, flushed_acc} -> {:ok, flushed_acc}
+                    {:error, reason} -> {:error, reason}
+                  end
+
+                other ->
+                  other
+              end
+            else
+              dispatch(routed_params, :chat_completions_stream, opts, fn mod, deployment ->
+                mod.chat_completion_stream(deployment, routed_params, stream_acc, stream_on_chunk)
               end)
+            end
 
-            {:ok, flushed_acc, meta}
+          dispatch_meta = Process.delete(:waarn_last_dispatch)
 
-          other ->
-            other
+          case {result, capture_enabled} do
+            {{:ok, {final_user_acc, final_capture}}, true} ->
+              captured = StreamCapture.finalize(final_capture)
+
+              emit_sink_event(:chat_completions_stream, %{
+                params: routed_params,
+                requested_model: requested_model,
+                response: captured.response,
+                usage: captured.usage,
+                truncated: captured.truncated,
+                stream: true,
+                status: :ok,
+                classifier_meta: classifier_meta,
+                dispatch_meta: dispatch_meta,
+                opts: opts
+              })
+
+              {:ok, final_user_acc, meta}
+
+            {{:ok, final_user_acc}, false} ->
+              {:ok, final_user_acc, meta}
+
+            {{:error, reason}, _} ->
+              emit_sink_event(:chat_completions_stream, %{
+                params: routed_params,
+                requested_model: requested_model,
+                stream: true,
+                status: :error,
+                error_detail: dispatch_error_detail(dispatch_meta, reason),
+                classifier_meta: classifier_meta,
+                dispatch_meta: dispatch_meta,
+                opts: opts
+              })
+
+              {:error, reason}
+          end
         end
-      else
-        case dispatch(routed_params, :chat_completions_stream, opts, fn mod, deployment ->
-               mod.chat_completion_stream(deployment, routed_params, acc, on_chunk)
-             end) do
-          {:ok, final_acc} -> {:ok, final_acc, meta}
-          other -> other
-        end
-      end
     end
+  end
+
+  defp reduce_stream_chunks(chunks, acc, on_chunk) do
+    Enum.reduce_while(chunks, {:ok, acc}, fn emitted, {:ok, acc_in} ->
+      case on_chunk.(emitted, acc_in) do
+        {:ok, next_acc} -> {:cont, {:ok, next_acc}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
   end
 
   def embeddings(params, opts \\ []) do
@@ -121,22 +269,58 @@ defmodule Waarn.Router do
 
   def embeddings_with_meta(params, opts \\ []) do
     principal = Keyword.get(opts, :principal)
+    requested_model = Map.get(params, "model")
 
     with {:ok, checked_params} <- Guardrail.run_pre(params),
          :ok <- Auth.authorize_model(principal, checked_params["model"]) do
       case Cache.get(:embeddings, checked_params, opts) do
         {:hit, cached} ->
+          emit_sink_event(:embeddings, %{
+            params: checked_params,
+            requested_model: requested_model,
+            response: cached,
+            status: :ok,
+            cached: true,
+            opts: opts
+          })
+
           {:ok, cached, %{cache_status: "HIT", classifier_meta: nil}}
 
         cache_state ->
           cache_status = if(cache_state == :miss, do: "MISS", else: nil)
 
-          with {:ok, resp} <-
-                 dispatch(checked_params, :embeddings, opts, fn mod, deployment ->
-                   mod.embeddings(deployment, checked_params)
-                 end) do
-            Cache.put(:embeddings, checked_params, resp, opts)
-            {:ok, resp, %{cache_status: cache_status, classifier_meta: nil}}
+          case dispatch(checked_params, :embeddings, opts, fn mod, deployment ->
+                 mod.embeddings(deployment, checked_params)
+               end) do
+            {:ok, resp} ->
+              dispatch_meta = Process.delete(:waarn_last_dispatch)
+              Cache.put(:embeddings, checked_params, resp, opts)
+
+              emit_sink_event(:embeddings, %{
+                params: checked_params,
+                requested_model: requested_model,
+                response: resp,
+                status: :ok,
+                cached: false,
+                dispatch_meta: dispatch_meta,
+                opts: opts
+              })
+
+              {:ok, resp, %{cache_status: cache_status, classifier_meta: nil}}
+
+            {:error, reason} ->
+              dispatch_meta = Process.delete(:waarn_last_dispatch)
+
+              emit_sink_event(:embeddings, %{
+                params: checked_params,
+                requested_model: requested_model,
+                status: :error,
+                error_detail: dispatch_error_detail(dispatch_meta, reason),
+                dispatch_meta: dispatch_meta,
+                opts: opts
+              })
+
+              {:error, reason}
           end
       end
     end
@@ -435,23 +619,102 @@ defmodule Waarn.Router do
         nil
       end
 
-    Waarn.Budget.record_request(
-      principal: Keyword.get(opts, :principal),
-      request_id: Keyword.get(opts, :request_id),
-      agent_harness: Keyword.get(opts, :agent_harness),
-      agent_version: Keyword.get(opts, :agent_version),
-      model_name: deployment.model_name,
-      provider_model: deployment.model,
-      provider: deployment.provider,
-      prompt_tokens: Map.get(usage, "prompt_tokens", 0),
-      completion_tokens: Map.get(usage, "completion_tokens", 0),
-      total_tokens: Map.get(usage, "total_tokens", 0),
-      cost_usd: trusted_cost,
-      latency_ms: latency_ms,
-      status: status,
-      error_detail: sanitize_detail(error_detail(reason), deployment, opts[:request_params])
-    )
+    entry =
+      Waarn.Budget.record_request(
+        principal: Keyword.get(opts, :principal),
+        request_id: Keyword.get(opts, :request_id),
+        agent_harness: Keyword.get(opts, :agent_harness),
+        agent_version: Keyword.get(opts, :agent_version),
+        model_name: deployment.model_name,
+        provider_model: deployment.model,
+        provider: deployment.provider,
+        prompt_tokens: Map.get(usage, "prompt_tokens", 0),
+        completion_tokens: Map.get(usage, "completion_tokens", 0),
+        total_tokens: Map.get(usage, "total_tokens", 0),
+        cost_usd: trusted_cost,
+        latency_ms: latency_ms,
+        status: status,
+        error_detail: sanitize_detail(error_detail(reason), deployment, opts[:request_params])
+      )
+
+    Process.put(:waarn_last_dispatch, %{deployment: deployment, entry: entry})
+    entry
   end
+
+  defp emit_sink_event(endpoint, data) do
+    opts = Map.get(data, :opts, [])
+    principal = Keyword.get(opts, :principal)
+    dispatch_meta = Map.get(data, :dispatch_meta) || %{}
+    deployment = Map.get(dispatch_meta, :deployment) || %{}
+    entry = Map.get(dispatch_meta, :entry) || %{}
+    response = Map.get(data, :response)
+
+    usage_map =
+      Map.get(data, :usage) ||
+        case response do
+          %{"usage" => u} when is_map(u) -> u
+          _ -> %{}
+        end
+
+    prompt_tokens = Map.get(usage_map, "prompt_tokens", Map.get(entry, :prompt_tokens, 0))
+
+    completion_tokens =
+      Map.get(usage_map, "completion_tokens", Map.get(entry, :completion_tokens, 0))
+
+    total_tokens =
+      Map.get(
+        usage_map,
+        "total_tokens",
+        Map.get(entry, :total_tokens, prompt_tokens + completion_tokens)
+      )
+
+    spend_usd = Map.get(entry, :spend_usd, 0.0)
+
+    event = %{
+      event_id: Ecto.UUID.generate(),
+      request_id: Keyword.get(opts, :request_id) || Map.get(entry, :request_id),
+      timestamp: DateTime.utc_now(),
+      endpoint: endpoint,
+      api_surface: Keyword.get(opts, :api_surface, :unspecified),
+      stream: Map.get(data, :stream, false),
+      status: Map.get(data, :status, :ok),
+      cached: Map.get(data, :cached, false),
+      latency_ms: Map.get(entry, :latency_ms, 0),
+      attribution: %{
+        organization_id: if(is_map(principal), do: principal[:organization_id]),
+        team_id: if(is_map(principal), do: principal[:team_id]),
+        user_id: if(is_map(principal), do: principal[:user_id]),
+        api_key_id: if(is_map(principal) and principal[:type] == :virtual_key, do: principal.id),
+        agent_harness: Keyword.get(opts, :agent_harness),
+        agent_version: Keyword.get(opts, :agent_version)
+      },
+      routing: %{
+        requested_model: Map.get(data, :requested_model),
+        model_name: Map.get(deployment, :model_name) || get_in(data, [:params, "model"]),
+        provider: Map.get(deployment, :provider),
+        provider_model: Map.get(deployment, :model),
+        classifier: Map.get(data, :classifier_meta)
+      },
+      usage: %{
+        prompt_tokens: prompt_tokens,
+        completion_tokens: completion_tokens,
+        total_tokens: total_tokens,
+        spend_microusd: round((spend_usd || 0.0) * 1_000_000)
+      },
+      request: Map.get(data, :params),
+      response: response,
+      error_detail: Map.get(data, :error_detail),
+      truncated: Map.get(data, :truncated, false)
+    }
+
+    Sink.emit(event)
+  end
+
+  defp dispatch_error_detail(%{entry: %{error_detail: detail}}, _reason)
+       when is_binary(detail) and detail != "",
+       do: detail
+
+  defp dispatch_error_detail(_meta, reason), do: error_detail(reason)
 
   defp sleep_retry_backoff(attempt_index, reason, remaining_ms) do
     base_ms = Application.get_env(:waarn, :retry_base_delay_ms, 50)

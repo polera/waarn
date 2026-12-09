@@ -612,7 +612,7 @@ defmodule WaarnWeb.ModelsLive do
     assign(socket,
       deployments: deployments,
       models: Config.list_models(),
-      credentials: Credentials.list_credentials(),
+      credentials: Credentials.list_provider_credentials(),
       router_settings: Config.router_settings()
     )
   end

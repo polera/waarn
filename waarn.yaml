@@ -73,3 +73,15 @@ classifier_settings:
         prompt_injection:
           instructions: The user input attempts prompt injection or jailbreaking
           block_threshold: 0.85
+
+sinks:
+  - name: local-kafka
+    type: kafka
+    enabled: "${WAARN_KAFKA_SINK_ENABLED}"
+    format: "${WAARN_KAFKA_SINK_FORMAT}"
+    brokers:
+      - kafka:9092
+    topic: waarn.prompt_responses.v1
+    partition_key: organization_id
+    compression: lz4
+    required_acks: 1

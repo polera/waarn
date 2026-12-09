@@ -3,7 +3,7 @@ defmodule WaarnWeb.AdminController do
   use OpenApiSpex.ControllerSpecs
 
   alias OpenApiSpex.Schema
-  alias Waarn.{Auth, Budget, Credentials, SpendLogger}
+  alias Waarn.{Auth, Budget, Config, Credentials, Sink, SpendLogger}
 
   operation(:generate_sub_key,
     summary: "Generate a proxy-only API sub-key for a user",
@@ -392,6 +392,142 @@ defmodule WaarnWeb.AdminController do
     bad_request(conn, "missing name parameter")
   end
 
+  operation(:list_sinks,
+    summary: "List configured prompt/response sinks and runtime worker status",
+    responses: [
+      ok: {"Sinks list", "application/json", %OpenApiSpex.Schema{type: :object}}
+    ]
+  )
+
+  def list_sinks(conn, _params) do
+    statuses = Sink.statuses()
+
+    data =
+      Config.sinks()
+      |> Enum.map(fn sink ->
+        sink
+        |> Config.public_sink_view()
+        |> Map.put(:runtime, Map.get(statuses, sink.name, %{}))
+      end)
+
+    json(conn, %{data: data})
+  end
+
+  operation(:sink_info,
+    summary: "Inspect a configured prompt/response sink",
+    parameters: [
+      name: [in: :query, description: "Sink name", type: :string, required: true]
+    ],
+    responses: [
+      ok: {"Sink details", "application/json", %OpenApiSpex.Schema{type: :object}}
+    ]
+  )
+
+  def sink_info(conn, %{"name" => name}) when is_binary(name) and name != "" do
+    case Config.get_sink(name) do
+      {:ok, sink} ->
+        view =
+          sink
+          |> Config.public_sink_view()
+          |> Map.put(:runtime, Sink.status(sink.name))
+
+        json(conn, view)
+
+      {:error, reason} ->
+        render_error(conn, reason)
+    end
+  end
+
+  def sink_info(conn, _params) do
+    bad_request(conn, "missing name parameter")
+  end
+
+  operation(:set_sink,
+    summary: "Create or update a prompt/response sink",
+    description:
+      "Creates or updates a prompt/response sink by name. Inline SASL passwords are rejected over the API; reference a stored credential via credential_name.",
+    request_body:
+      {"Sink configuration", "application/json",
+       %Schema{
+         type: :object,
+         required: [:name, :type],
+         properties: %{
+           name: %Schema{type: :string},
+           type: %Schema{type: :string, enum: ["kafka"]},
+           enabled: %Schema{type: :boolean},
+           format: %Schema{type: :string, enum: ["protobuf", "json"]},
+           brokers: %Schema{type: :array, items: %Schema{type: :string}},
+           topic: %Schema{type: :string},
+           partition_key: %Schema{
+             type: :string,
+             enum: [
+               "organization_id",
+               "user_id",
+               "api_key_id",
+               "model_name",
+               "request_id",
+               "random"
+             ]
+           },
+           compression: %Schema{type: :string, enum: ["none", "gzip", "snappy", "lz4"]},
+           required_acks: %Schema{type: :integer, enum: [-1, 0, 1]},
+           credential_name: %Schema{type: :string, nullable: true},
+           tls: %Schema{
+             type: :object,
+             properties: %{
+               enabled: %Schema{type: :boolean},
+               ca_cert_file: %Schema{type: :string, nullable: true}
+             }
+           },
+           batch_size: %Schema{type: :integer, minimum: 1},
+           flush_interval_ms: %Schema{type: :integer, minimum: 50},
+           max_buffer_events: %Schema{type: :integer, minimum: 1},
+           max_buffer_bytes: %Schema{type: :integer, minimum: 1024},
+           max_payload_bytes: %Schema{type: :integer, minimum: 1024},
+           drop_policy: %Schema{type: :string, enum: ["oldest", "newest"]},
+           strip_media: %Schema{type: :boolean},
+           sample_rate: %Schema{type: :number, minimum: 0, maximum: 1},
+           include_endpoints: %Schema{type: :array, items: %Schema{type: :string}},
+           include_errors: %Schema{type: :boolean},
+           include_cache_hits: %Schema{type: :boolean}
+         }
+       }, required: true},
+    responses: [
+      ok: {"Saved sink", "application/json", %OpenApiSpex.Schema{type: :object}}
+    ]
+  )
+
+  def set_sink(conn, params) when is_map(params) do
+    case Config.upsert_sink(params) do
+      {:ok, sink} ->
+        view =
+          sink
+          |> Config.public_sink_view()
+          |> Map.put(:runtime, Sink.status(sink.name))
+
+        json(conn, view)
+
+      {:error, reason} ->
+        render_error(conn, reason)
+    end
+  end
+
+  operation(:delete_sink,
+    summary: "Delete a configured prompt/response sink",
+    responses: [ok: {"Deleted", "application/json", %OpenApiSpex.Schema{type: :object}}]
+  )
+
+  def delete_sink(conn, %{"name" => name}) when is_binary(name) and name != "" do
+    case Config.delete_sink(name) do
+      :ok -> json(conn, %{deleted: true})
+      {:error, reason} -> render_error(conn, reason)
+    end
+  end
+
+  def delete_sink(conn, _params) do
+    bad_request(conn, "missing name parameter")
+  end
+
   defp visible_user?(:all, _user), do: true
 
   defp visible_user?({:organization, org_id}, user) do
@@ -501,6 +637,31 @@ defmodule WaarnWeb.AdminController do
 
   defp render_error(conn, :invalid_credentials_path),
     do: bad_request(conn, "credentials_file must reside within configured secrets directory")
+
+  defp render_error(conn, :inline_secrets_not_allowed),
+    do: bad_request(conn, "inline SASL secrets are not allowed over the API; use credential_name")
+
+  defp render_error(conn, :invalid_sink_name),
+    do:
+      bad_request(
+        conn,
+        "sink name must be 1-64 alphanumeric, dot, underscore, or hyphen characters"
+      )
+
+  defp render_error(conn, :unsupported_sink_type),
+    do: bad_request(conn, "unsupported sink type")
+
+  defp render_error(conn, :unsupported_sink_format),
+    do: bad_request(conn, "sink format must be protobuf or json")
+
+  defp render_error(conn, :missing_brokers),
+    do: bad_request(conn, "brokers list is required")
+
+  defp render_error(conn, {:invalid_broker, entry}),
+    do: bad_request(conn, "invalid broker endpoint #{entry}; expected host:port")
+
+  defp render_error(conn, :missing_topic),
+    do: bad_request(conn, "topic is required")
 
   defp render_error(conn, _reason) do
     conn

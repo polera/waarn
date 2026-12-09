@@ -1,0 +1,79 @@
+syntax = "proto3";
+
+package waarn.sink.v1;
+
+enum Endpoint {
+  ENDPOINT_UNSPECIFIED = 0;
+  ENDPOINT_CHAT_COMPLETIONS = 1;
+  ENDPOINT_CHAT_COMPLETIONS_STREAM = 2;
+  ENDPOINT_EMBEDDINGS = 3;
+  ENDPOINT_RERANK = 4;
+  ENDPOINT_AUDIO_TRANSCRIPTION = 5;
+}
+
+enum ApiSurface {
+  API_SURFACE_UNSPECIFIED = 0;
+  API_SURFACE_OPENAI_CHAT = 1;
+  API_SURFACE_ANTHROPIC_MESSAGES = 2;
+  API_SURFACE_OPENAI_RESPONSES = 3;
+  API_SURFACE_OPENAI_EMBEDDINGS = 4;
+}
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  STATUS_OK = 1;
+  STATUS_ERROR = 2;
+  STATUS_GUARDRAIL_BLOCKED = 3;
+}
+
+message Attribution {
+  bytes organization_id = 1;
+  bytes team_id = 2;
+  bytes user_id = 3;
+  bytes api_key_id = 4;
+  string agent_harness = 5;
+  string agent_version = 6;
+}
+
+message ClassifierMeta {
+  string label = 1;
+  float confidence = 2;
+  string routed_model = 3;
+}
+
+message Routing {
+  string requested_model = 1;
+  string model_name = 2;
+  string provider = 3;
+  string provider_model = 4;
+  ClassifierMeta classifier = 5;
+}
+
+message Usage {
+  uint32 prompt_tokens = 1;
+  uint32 completion_tokens = 2;
+  uint32 total_tokens = 3;
+  uint64 spend_microusd = 4;
+}
+
+message PromptResponseEvent {
+  uint32 schema_version = 1;
+  bytes event_id = 2;
+  string request_id = 3;
+  int64 timestamp_us = 4;
+  Endpoint endpoint = 5;
+  ApiSurface api_surface = 6;
+  bool stream = 7;
+  Status status = 8;
+  bool cached = 9;
+  uint32 latency_ms = 10;
+
+  Attribution attribution = 11;
+  Routing routing = 12;
+  Usage usage = 13;
+
+  bytes request_json = 14;
+  bytes response_json = 15;
+  string error_detail = 16;
+  bool truncated = 17;
+}

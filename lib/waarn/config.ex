@@ -13,6 +13,8 @@ defmodule Waarn.Config do
   @deployed_key {__MODULE__, :deployed}
   @guardrails_key {__MODULE__, :guardrails}
   @classifier_key {__MODULE__, :classifier_settings}
+  @sinks_key {__MODULE__, :sinks}
+  @sink_overrides_key {__MODULE__, :sink_overrides}
 
   @default_router_settings %{
     routing_strategy: :round_robin,
@@ -49,14 +51,15 @@ defmodule Waarn.Config do
 
   @impl true
   def init(_opts) do
-    {models, router_settings, cache_settings, guardrails, classifier_settings} =
+    {models, router_settings, cache_settings, guardrails, classifier_settings, sinks} =
       case Application.get_env(:waarn, :config_path) do
         nil ->
           {%{}, @default_router_settings, @default_cache_settings, [],
-           @default_classifier_settings}
+           @default_classifier_settings, []}
 
         path ->
-          load_file(path)
+          {m, r, c, g, cl} = load_file(path)
+          {m, r, c, g, cl, load_sinks_from_file(path)}
       end
 
     yaml_ids =
@@ -70,7 +73,8 @@ defmodule Waarn.Config do
       router: router_settings,
       cache: cache_settings,
       guardrails: guardrails,
-      classifier: classifier_settings
+      classifier: classifier_settings,
+      sinks: sinks
     })
 
     :persistent_term.put(@models_key, models)
@@ -79,6 +83,8 @@ defmodule Waarn.Config do
     :persistent_term.put(@cache_key, cache_settings)
     :persistent_term.put(@guardrails_key, guardrails)
     :persistent_term.put(@classifier_key, classifier_settings)
+    :persistent_term.put(@sinks_key, sinks)
+    :persistent_term.put(@sink_overrides_key, %{})
 
     case do_hydrate_from_repo() do
       :ok -> {:ok, %{}}
@@ -149,6 +155,22 @@ defmodule Waarn.Config do
 
   def handle_call({:delete_classifier_route, alias_name}, _from, state) do
     {:reply, do_delete_classifier_route(alias_name), state}
+  end
+
+  def handle_call({:put_sinks, sinks}, _from, state) do
+    {:reply, do_put_sinks(sinks), state}
+  end
+
+  def handle_call({:apply_remote_sinks, sinks}, _from, state) do
+    {:reply, do_apply_remote_sinks(sinks), state}
+  end
+
+  def handle_call({:upsert_sink, params}, _from, state) do
+    {:reply, do_upsert_sink(params), state}
+  end
+
+  def handle_call({:delete_sink, name}, _from, state) do
+    {:reply, do_delete_sink(name), state}
   end
 
   defp serialize(request, fallback) do
@@ -387,6 +409,7 @@ defmodule Waarn.Config do
         do_apply_remote_classifier_settings(settings.classifier)
         do_apply_remote_cache_settings(settings.cache)
         do_apply_remote_guardrails(settings.guardrails)
+        do_apply_remote_sinks(Map.get(settings, :sinks, []))
 
       {:error, _reason} ->
         Logger.error("Could not load routing settings from Postgres")
@@ -415,6 +438,12 @@ defmodule Waarn.Config do
 
   defp apply_settings_row(%{name: "guardrails", settings: %{"rules" => rules}}, base),
     do: %{base | guardrails: normalize_guardrails(rules)}
+
+  defp apply_settings_row(%{name: "sinks", settings: %{"overrides" => overrides}}, base)
+       when is_map(overrides) do
+    :persistent_term.put(@sink_overrides_key, overrides)
+    %{base | sinks: merge_sinks(Map.get(base, :sinks, []), overrides)}
+  end
 
   defp apply_settings_row(%{name: "classifier", settings: settings}, base) do
     overrides =
@@ -734,6 +763,617 @@ defmodule Waarn.Config do
     else
       {:error, :not_found}
     end
+  end
+
+  def sinks do
+    settings_value(:sinks, @sinks_key, [])
+  end
+
+  def get_sink(name) when is_binary(name) do
+    case Enum.find(sinks(), &(&1.name == name)) do
+      nil -> {:error, :not_found}
+      sink -> {:ok, sink}
+    end
+  end
+
+  def put_sinks(sink_list) when is_list(sink_list) do
+    serialize({:put_sinks, sink_list}, fn -> do_put_sinks(sink_list) end)
+  end
+
+  defp do_put_sinks(sink_list) do
+    normalized = Enum.map(sink_list, &normalize_sink_map/1)
+    :persistent_term.put(@sinks_key, normalized)
+    :persistent_term.put(@sink_overrides_key, %{})
+    Waarn.Sink.Supervisor.reconcile(normalized)
+    :ok
+  end
+
+  def apply_remote_sinks(sink_list) when is_list(sink_list) do
+    serialize({:apply_remote_sinks, sink_list}, fn -> do_apply_remote_sinks(sink_list) end)
+  end
+
+  defp do_apply_remote_sinks(sink_list) do
+    :persistent_term.put(@sinks_key, sink_list)
+    Waarn.Sink.Supervisor.reconcile(sink_list)
+    :ok
+  end
+
+  def upsert_sink(params) when is_map(params) do
+    serialize({:upsert_sink, params}, fn -> do_upsert_sink(params) end)
+  end
+
+  defp do_upsert_sink(params) do
+    with :ok <- reject_inline_sink_secrets(params),
+         {:ok, sink} <- validate_and_build_sink(params) do
+      overrides = :persistent_term.get(@sink_overrides_key, %{})
+      next_overrides = Map.put(overrides, sink.name, serialize_sink_override(sink))
+      base_sinks = Map.get(:persistent_term.get(@deployed_key, %{}), :sinks, [])
+      merged = merge_sinks(base_sinks, next_overrides)
+
+      with :ok <- persist_routing_settings("sinks", %{"overrides" => next_overrides}) do
+        :persistent_term.put(@sink_overrides_key, next_overrides)
+        :persistent_term.put(@sinks_key, merged)
+        Waarn.Sink.Supervisor.reconcile(merged)
+        Waarn.Cluster.broadcast({:sinks, merged})
+        Audit.log("sink.upsert", %{name: sink.name, type: sink.type, enabled: sink.enabled})
+        {:ok, sink}
+      end
+    end
+  end
+
+  def delete_sink(name) when is_binary(name) do
+    serialize({:delete_sink, name}, fn -> do_delete_sink(name) end)
+  end
+
+  defp do_delete_sink(name) do
+    trimmed = String.trim(name)
+    current = sinks()
+
+    case Enum.find(current, &(&1.name == trimmed)) do
+      nil ->
+        {:error, :not_found}
+
+      _sink ->
+        overrides = :persistent_term.get(@sink_overrides_key, %{})
+        base_sinks = Map.get(:persistent_term.get(@deployed_key, %{}), :sinks, [])
+
+        next_overrides =
+          if Enum.any?(base_sinks, &(&1.name == trimmed)) do
+            Map.put(overrides, trimmed, %{"deleted" => true})
+          else
+            Map.delete(overrides, trimmed)
+          end
+
+        merged = merge_sinks(base_sinks, next_overrides)
+
+        with :ok <- persist_routing_settings("sinks", %{"overrides" => next_overrides}) do
+          :persistent_term.put(@sink_overrides_key, next_overrides)
+          :persistent_term.put(@sinks_key, merged)
+          Waarn.Sink.Supervisor.reconcile(merged)
+          Waarn.Cluster.broadcast({:sinks, merged})
+          Audit.log("sink.delete", %{name: trimmed})
+          :ok
+        end
+    end
+  end
+
+  def public_sink_view(sink) when is_map(sink) do
+    %{
+      name: sink.name,
+      type: to_string(sink.type),
+      enabled: sink.enabled,
+      format: to_string(sink.format),
+      brokers: sink.brokers,
+      topic: sink.topic,
+      partition_key: to_string(sink.partition_key),
+      compression: to_string(sink.compression),
+      required_acks: sink.required_acks,
+      credential_name: sink.credential_name,
+      tls: %{
+        enabled: get_in(sink, [:tls, :enabled]) == true,
+        ca_cert_file: get_in(sink, [:tls, :ca_cert_file])
+      },
+      batch_size: sink.batch_size,
+      flush_interval_ms: sink.flush_interval_ms,
+      max_buffer_events: sink.max_buffer_events,
+      max_buffer_bytes: sink.max_buffer_bytes,
+      max_payload_bytes: sink.max_payload_bytes,
+      drop_policy: to_string(sink.drop_policy),
+      strip_media: sink.strip_media,
+      sample_rate: sink.sample_rate,
+      include_endpoints: Enum.map(sink.include_endpoints, &to_string/1),
+      include_errors: sink.include_errors,
+      include_cache_hits: sink.include_cache_hits,
+      source: to_string(Map.get(sink, :source, :dynamic))
+    }
+  end
+
+  def load_sinks_from_file(path) when is_binary(path) do
+    path
+    |> read_document()
+    |> Map.get("sinks", [])
+    |> normalize_yaml_sinks()
+  end
+
+  defp normalize_yaml_sinks(list) when is_list(list) do
+    list
+    |> Enum.filter(&is_map/1)
+    |> Enum.map(&normalize_yaml_sink/1)
+    |> Enum.reject(&is_nil/1)
+  end
+
+  defp normalize_yaml_sinks(_), do: []
+
+  defp normalize_yaml_sink(raw) do
+    name = raw["name"] |> interpolate() |> blank_to_nil()
+
+    if is_nil(name) do
+      nil
+    else
+      tls_raw = Map.get(raw, "tls") || %{}
+      sasl_raw = Map.get(raw, "sasl")
+
+      sasl =
+        if is_map(sasl_raw) do
+          %{
+            mechanism: interpolate(sasl_raw["mechanism"]) || "scram_sha_512",
+            username: interpolate(sasl_raw["username"]),
+            password: interpolate(sasl_raw["password"])
+          }
+        else
+          nil
+        end
+
+      %{
+        name: name,
+        type: parse_sink_type(interpolate(raw["type"])),
+        enabled: raw |> Map.get("enabled", true) |> interpolate() |> parse_bool(false),
+        format: parse_sink_format(interpolate(raw["format"])),
+        brokers: normalize_brokers_input(raw["brokers"], &interpolate/1),
+        topic: raw["topic"] |> interpolate() |> blank_to_nil(),
+        partition_key: parse_partition_key(interpolate(raw["partition_key"])),
+        compression: parse_compression(interpolate(raw["compression"])),
+        required_acks: parse_required_acks(raw["required_acks"]),
+        credential_name: raw["credential_name"] |> interpolate() |> blank_to_nil(),
+        tls: %{
+          enabled: tls_raw |> Map.get("enabled", false) |> interpolate() |> parse_bool(false),
+          ca_cert_file: tls_raw["ca_cert_file"] |> interpolate() |> blank_to_nil()
+        },
+        sasl: sasl,
+        batch_size: clamp_int(raw["batch_size"], 100, 1, 10_000),
+        flush_interval_ms: clamp_int(raw["flush_interval_ms"], 1_000, 50, 60_000),
+        max_buffer_events: clamp_int(raw["max_buffer_events"], 5_000, 1, 100_000),
+        max_buffer_bytes: clamp_int(raw["max_buffer_bytes"], 52_428_800, 1_024, 536_870_912),
+        max_payload_bytes: clamp_int(raw["max_payload_bytes"], 262_144, 1_024, 10_485_760),
+        drop_policy: parse_drop_policy(interpolate(raw["drop_policy"])),
+        strip_media: Map.get(raw, "strip_media", true) == true,
+        sample_rate: raw["sample_rate"] |> parse_float(1.0) |> max(0.0) |> min(1.0),
+        include_endpoints: normalize_sink_endpoints(raw["include_endpoints"]),
+        include_errors: Map.get(raw, "include_errors", true) == true,
+        include_cache_hits: Map.get(raw, "include_cache_hits", false) == true,
+        source: :yaml
+      }
+    end
+  end
+
+  defp normalize_sink_map(sink) when is_map(sink) do
+    tls = Map.get(sink, :tls) || %{}
+
+    Map.merge(sink, %{
+      name: to_string(Map.get(sink, :name, "")),
+      type: Map.get(sink, :type, :kafka),
+      enabled: Map.get(sink, :enabled, true) == true,
+      format: parse_sink_format(Map.get(sink, :format, :protobuf)),
+      brokers: normalize_brokers_input(Map.get(sink, :brokers, []), &Function.identity/1),
+      topic: blank_to_nil(Map.get(sink, :topic)),
+      partition_key: parse_partition_key(Map.get(sink, :partition_key, :organization_id)),
+      compression: parse_compression(Map.get(sink, :compression, :lz4)),
+      required_acks: parse_required_acks(Map.get(sink, :required_acks, 1)),
+      credential_name: blank_to_nil(Map.get(sink, :credential_name)),
+      tls: %{
+        enabled: Map.get(tls, :enabled, false) == true,
+        ca_cert_file: blank_to_nil(Map.get(tls, :ca_cert_file))
+      },
+      sasl: Map.get(sink, :sasl),
+      batch_size: clamp_int(Map.get(sink, :batch_size), 100, 1, 10_000),
+      flush_interval_ms: clamp_int(Map.get(sink, :flush_interval_ms), 1_000, 50, 60_000),
+      max_buffer_events: clamp_int(Map.get(sink, :max_buffer_events), 5_000, 1, 100_000),
+      max_buffer_bytes:
+        clamp_int(Map.get(sink, :max_buffer_bytes), 52_428_800, 1_024, 536_870_912),
+      max_payload_bytes: clamp_int(Map.get(sink, :max_payload_bytes), 262_144, 1_024, 10_485_760),
+      drop_policy: parse_drop_policy(Map.get(sink, :drop_policy, :oldest)),
+      strip_media: Map.get(sink, :strip_media, true) == true,
+      sample_rate: Map.get(sink, :sample_rate) |> parse_float(1.0) |> max(0.0) |> min(1.0),
+      include_endpoints: normalize_sink_endpoints(Map.get(sink, :include_endpoints)),
+      include_errors: Map.get(sink, :include_errors, true) == true,
+      include_cache_hits: Map.get(sink, :include_cache_hits, false) == true,
+      source: Map.get(sink, :source, :dynamic)
+    })
+  end
+
+  defp reject_inline_sink_secrets(params) do
+    sasl = params["sasl"] || params[:sasl]
+
+    if is_map(sasl) and map_size(sasl) > 0 do
+      {:error, :inline_secrets_not_allowed}
+    else
+      :ok
+    end
+  end
+
+  defp validate_and_build_sink(params) do
+    raw_name = blank_to_nil(params["name"] || params[:name])
+
+    with {:ok, name} <- validate_sink_name(raw_name),
+         existing = Enum.find(sinks(), &(&1.name == name)),
+         raw_type = params["type"] || params[:type] || (existing && existing.type) || :kafka,
+         {:ok, type} <- parse_sink_type_strict(raw_type),
+         raw_format =
+           params["format"] || params[:format] || (existing && existing.format) || :protobuf,
+         {:ok, format} <- parse_sink_format_strict(raw_format),
+         brokers =
+           if(Map.has_key?(params, "brokers") or Map.has_key?(params, :brokers),
+             do:
+               normalize_brokers_input(
+                 Map.get(params, "brokers", Map.get(params, :brokers)),
+                 &Function.identity/1
+               ),
+             else: (existing && existing.brokers) || []
+           ),
+         topic = pick_optional(params, :topic, existing && existing.topic),
+         :ok <- validate_sink_target(type, brokers, topic),
+         tls_input = Map.get(params, "tls", Map.get(params, :tls)),
+         tls_enabled = resolve_tls_enabled(params, tls_input, existing),
+         ca_cert_file = resolve_tls_ca_cert(params, tls_input, existing),
+         :ok <- validate_optional_credentials_path(ca_cert_file) do
+      sink = %{
+        name: name,
+        type: type,
+        enabled: resolve_bool(params, :enabled, if(existing, do: existing.enabled, else: true)),
+        format: format,
+        brokers: brokers,
+        topic: topic,
+        partition_key:
+          parse_partition_key(
+            params["partition_key"] || params[:partition_key] ||
+              (existing && existing.partition_key) || :organization_id
+          ),
+        compression:
+          parse_compression(
+            params["compression"] || params[:compression] ||
+              (existing && existing.compression) || :lz4
+          ),
+        required_acks:
+          parse_required_acks(
+            Map.get(
+              params,
+              "required_acks",
+              Map.get(params, :required_acks, (existing && existing.required_acks) || 1)
+            )
+          ),
+        credential_name:
+          pick_optional(params, :credential_name, existing && existing.credential_name),
+        tls: %{enabled: tls_enabled, ca_cert_file: ca_cert_file},
+        sasl: nil,
+        batch_size:
+          clamp_int(
+            params["batch_size"] || params[:batch_size],
+            (existing && existing.batch_size) || 100,
+            1,
+            10_000
+          ),
+        flush_interval_ms:
+          clamp_int(
+            params["flush_interval_ms"] || params[:flush_interval_ms],
+            (existing && existing.flush_interval_ms) || 1_000,
+            50,
+            60_000
+          ),
+        max_buffer_events:
+          clamp_int(
+            params["max_buffer_events"] || params[:max_buffer_events],
+            (existing && existing.max_buffer_events) || 5_000,
+            1,
+            100_000
+          ),
+        max_buffer_bytes:
+          clamp_int(
+            params["max_buffer_bytes"] || params[:max_buffer_bytes],
+            (existing && existing.max_buffer_bytes) || 52_428_800,
+            1_024,
+            536_870_912
+          ),
+        max_payload_bytes:
+          clamp_int(
+            params["max_payload_bytes"] || params[:max_payload_bytes],
+            (existing && existing.max_payload_bytes) || 262_144,
+            1_024,
+            10_485_760
+          ),
+        drop_policy:
+          parse_drop_policy(
+            params["drop_policy"] || params[:drop_policy] ||
+              (existing && existing.drop_policy) || :oldest
+          ),
+        strip_media:
+          resolve_bool(params, :strip_media, if(existing, do: existing.strip_media, else: true)),
+        sample_rate:
+          Map.get(params, "sample_rate", Map.get(params, :sample_rate))
+          |> parse_float((existing && existing.sample_rate) || 1.0)
+          |> max(0.0)
+          |> min(1.0),
+        include_endpoints:
+          if(
+            Map.has_key?(params, "include_endpoints") or Map.has_key?(params, :include_endpoints),
+            do:
+              normalize_sink_endpoints(
+                Map.get(params, "include_endpoints", Map.get(params, :include_endpoints))
+              ),
+            else:
+              (existing && existing.include_endpoints) ||
+                [:chat_completions, :chat_completions_stream]
+          ),
+        include_errors:
+          resolve_bool(
+            params,
+            :include_errors,
+            if(existing, do: existing.include_errors, else: true)
+          ),
+        include_cache_hits:
+          resolve_bool(
+            params,
+            :include_cache_hits,
+            if(existing, do: existing.include_cache_hits, else: false)
+          ),
+        source: :dynamic
+      }
+
+      {:ok, sink}
+    end
+  end
+
+  defp merge_sinks(base_sinks, overrides) when is_list(base_sinks) and is_map(overrides) do
+    base_map = Map.new(base_sinks, &{&1.name, &1})
+
+    Enum.reduce(overrides, base_map, fn {name, raw}, acc ->
+      case raw do
+        %{"deleted" => true} ->
+          Map.delete(acc, name)
+
+        map when is_map(map) ->
+          Map.put(acc, name, deserialize_sink_override(name, map))
+
+        _ ->
+          acc
+      end
+    end)
+    |> Map.values()
+    |> Enum.sort_by(& &1.name)
+  end
+
+  defp serialize_sink_override(sink) do
+    %{
+      "name" => sink.name,
+      "type" => to_string(sink.type),
+      "enabled" => sink.enabled,
+      "format" => to_string(sink.format),
+      "brokers" => sink.brokers,
+      "topic" => sink.topic,
+      "partition_key" => to_string(sink.partition_key),
+      "compression" => to_string(sink.compression),
+      "required_acks" => sink.required_acks,
+      "credential_name" => sink.credential_name,
+      "tls" => %{
+        "enabled" => get_in(sink, [:tls, :enabled]) == true,
+        "ca_cert_file" => get_in(sink, [:tls, :ca_cert_file])
+      },
+      "batch_size" => sink.batch_size,
+      "flush_interval_ms" => sink.flush_interval_ms,
+      "max_buffer_events" => sink.max_buffer_events,
+      "max_buffer_bytes" => sink.max_buffer_bytes,
+      "max_payload_bytes" => sink.max_payload_bytes,
+      "drop_policy" => to_string(sink.drop_policy),
+      "strip_media" => sink.strip_media,
+      "sample_rate" => sink.sample_rate,
+      "include_endpoints" => Enum.map(sink.include_endpoints, &to_string/1),
+      "include_errors" => sink.include_errors,
+      "include_cache_hits" => sink.include_cache_hits
+    }
+  end
+
+  defp deserialize_sink_override(name, raw) do
+    tls = Map.get(raw, "tls") || %{}
+
+    %{
+      name: name,
+      type: parse_sink_type(raw["type"]),
+      enabled: Map.get(raw, "enabled", true) == true,
+      format: parse_sink_format(raw["format"]),
+      brokers: normalize_brokers_input(raw["brokers"], &Function.identity/1),
+      topic: blank_to_nil(raw["topic"]),
+      partition_key: parse_partition_key(raw["partition_key"]),
+      compression: parse_compression(raw["compression"]),
+      required_acks: parse_required_acks(raw["required_acks"]),
+      credential_name: blank_to_nil(raw["credential_name"]),
+      tls: %{
+        enabled: Map.get(tls, "enabled", false) == true,
+        ca_cert_file: blank_to_nil(tls["ca_cert_file"])
+      },
+      sasl: nil,
+      batch_size: clamp_int(raw["batch_size"], 100, 1, 10_000),
+      flush_interval_ms: clamp_int(raw["flush_interval_ms"], 1_000, 50, 60_000),
+      max_buffer_events: clamp_int(raw["max_buffer_events"], 5_000, 1, 100_000),
+      max_buffer_bytes: clamp_int(raw["max_buffer_bytes"], 52_428_800, 1_024, 536_870_912),
+      max_payload_bytes: clamp_int(raw["max_payload_bytes"], 262_144, 1_024, 10_485_760),
+      drop_policy: parse_drop_policy(raw["drop_policy"]),
+      strip_media: Map.get(raw, "strip_media", true) == true,
+      sample_rate: raw["sample_rate"] |> parse_float(1.0) |> max(0.0) |> min(1.0),
+      include_endpoints: normalize_sink_endpoints(raw["include_endpoints"]),
+      include_errors: Map.get(raw, "include_errors", true) == true,
+      include_cache_hits: Map.get(raw, "include_cache_hits", false) == true,
+      source: :dynamic
+    }
+  end
+
+  defp validate_sink_name(name) when is_binary(name) do
+    if Regex.match?(~r/\A[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\z/, name) do
+      {:ok, name}
+    else
+      {:error, :invalid_sink_name}
+    end
+  end
+
+  defp validate_sink_name(_), do: {:error, :invalid_sink_name}
+
+  defp validate_sink_target(:kafka, brokers, topic) do
+    with {:ok, _} <- Waarn.Sink.Kafka.parse_brokers(brokers) do
+      if is_binary(topic) and String.trim(topic) != "" do
+        :ok
+      else
+        {:error, :missing_topic}
+      end
+    end
+  end
+
+  defp resolve_tls_enabled(params, tls_input, existing) do
+    cond do
+      is_map(tls_input) and
+          (Map.has_key?(tls_input, "enabled") or Map.has_key?(tls_input, :enabled)) ->
+        parse_bool(Map.get(tls_input, "enabled", Map.get(tls_input, :enabled)), false)
+
+      Map.has_key?(params, "tls_enabled") or Map.has_key?(params, :tls_enabled) ->
+        parse_bool(Map.get(params, "tls_enabled", Map.get(params, :tls_enabled)), false)
+
+      true ->
+        (existing && get_in(existing, [:tls, :enabled])) || false
+    end
+  end
+
+  defp resolve_tls_ca_cert(params, tls_input, existing) do
+    cond do
+      is_map(tls_input) and
+          (Map.has_key?(tls_input, "ca_cert_file") or Map.has_key?(tls_input, :ca_cert_file)) ->
+        blank_to_nil(Map.get(tls_input, "ca_cert_file", Map.get(tls_input, :ca_cert_file)))
+
+      Map.has_key?(params, "tls_ca_cert_file") or Map.has_key?(params, :tls_ca_cert_file) ->
+        blank_to_nil(Map.get(params, "tls_ca_cert_file", Map.get(params, :tls_ca_cert_file)))
+
+      true ->
+        existing && get_in(existing, [:tls, :ca_cert_file])
+    end
+  end
+
+  defp resolve_bool(params, atom_key, default) do
+    str_key = Atom.to_string(atom_key)
+
+    cond do
+      Map.has_key?(params, str_key) -> parse_bool(Map.get(params, str_key), default)
+      Map.has_key?(params, atom_key) -> parse_bool(Map.get(params, atom_key), default)
+      true -> default
+    end
+  end
+
+  defp parse_bool(true, _default), do: true
+  defp parse_bool(false, _default), do: false
+  defp parse_bool("true", _default), do: true
+  defp parse_bool("false", _default), do: false
+  defp parse_bool("1", _default), do: true
+  defp parse_bool("0", _default), do: false
+  defp parse_bool(_, default), do: default
+
+  defp parse_sink_type_strict("kafka"), do: {:ok, :kafka}
+  defp parse_sink_type_strict(:kafka), do: {:ok, :kafka}
+  defp parse_sink_type_strict(_), do: {:error, :unsupported_sink_type}
+
+  defp parse_sink_type("kafka"), do: :kafka
+  defp parse_sink_type(:kafka), do: :kafka
+  defp parse_sink_type(_), do: :kafka
+
+  defp parse_sink_format_strict("protobuf"), do: {:ok, :protobuf}
+  defp parse_sink_format_strict(:protobuf), do: {:ok, :protobuf}
+  defp parse_sink_format_strict("json"), do: {:ok, :json}
+  defp parse_sink_format_strict(:json), do: {:ok, :json}
+  defp parse_sink_format_strict(_), do: {:error, :unsupported_sink_format}
+
+  defp parse_sink_format("json"), do: :json
+  defp parse_sink_format(:json), do: :json
+  defp parse_sink_format(_), do: :protobuf
+
+  defp parse_partition_key("organization_id"), do: :organization_id
+  defp parse_partition_key(:organization_id), do: :organization_id
+  defp parse_partition_key("user_id"), do: :user_id
+  defp parse_partition_key(:user_id), do: :user_id
+  defp parse_partition_key("api_key_id"), do: :api_key_id
+  defp parse_partition_key(:api_key_id), do: :api_key_id
+  defp parse_partition_key("model_name"), do: :model_name
+  defp parse_partition_key(:model_name), do: :model_name
+  defp parse_partition_key("request_id"), do: :request_id
+  defp parse_partition_key(:request_id), do: :request_id
+  defp parse_partition_key("random"), do: :random
+  defp parse_partition_key(:random), do: :random
+  defp parse_partition_key(_), do: :organization_id
+
+  defp parse_compression("none"), do: :none
+  defp parse_compression(:none), do: :none
+  defp parse_compression("gzip"), do: :gzip
+  defp parse_compression(:gzip), do: :gzip
+  defp parse_compression("snappy"), do: :snappy
+  defp parse_compression(:snappy), do: :snappy
+  defp parse_compression("lz4"), do: :lz4
+  defp parse_compression(:lz4), do: :lz4
+  defp parse_compression(_), do: :lz4
+
+  defp parse_required_acks(val) do
+    case parse_int(val, 1) do
+      n when n in [-1, 0, 1] -> n
+      _ -> 1
+    end
+  end
+
+  defp parse_drop_policy("newest"), do: :newest
+  defp parse_drop_policy(:newest), do: :newest
+  defp parse_drop_policy(_), do: :oldest
+
+  defp normalize_brokers_input(brokers, resolve_value) when is_list(brokers) do
+    brokers
+    |> Enum.flat_map(fn item ->
+      item
+      |> resolve_value.()
+      |> to_string()
+      |> String.split(",")
+      |> Enum.map(&String.trim/1)
+    end)
+    |> Enum.reject(&(&1 == ""))
+  end
+
+  defp normalize_brokers_input(brokers, resolve_value) when is_binary(brokers) do
+    normalize_brokers_input([brokers], resolve_value)
+  end
+
+  defp normalize_brokers_input(_, _), do: []
+
+  defp normalize_sink_endpoints(list) when is_list(list) do
+    allowed = %{
+      "chat_completions" => :chat_completions,
+      "chat_completions_stream" => :chat_completions_stream,
+      "embeddings" => :embeddings,
+      "rerank" => :rerank,
+      "audio_transcription" => :audio_transcription
+    }
+
+    parsed =
+      list
+      |> Enum.map(&Map.get(allowed, to_string(&1)))
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
+    if parsed == [], do: [:chat_completions, :chat_completions_stream], else: parsed
+  end
+
+  defp normalize_sink_endpoints(_), do: [:chat_completions, :chat_completions_stream]
+
+  defp clamp_int(val, default, min_val, max_val) do
+    val |> parse_int(default) |> max(min_val) |> min(max_val)
   end
 
   defp settings_value(name, key, default) do

@@ -17,7 +17,7 @@ defmodule WaarnWeb.EmbeddingsController do
   )
 
   def create(conn, params) do
-    opts = WaarnWeb.ProxyRequest.opts(conn)
+    opts = WaarnWeb.ProxyRequest.opts(conn, :openai_embeddings)
 
     case Waarn.Router.embeddings(params, opts) do
       {:ok, response} ->
