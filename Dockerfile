@@ -1,7 +1,7 @@
 FROM docker.io/hexpm/elixir:1.18.3-erlang-27.3-debian-bookworm-20250317-slim AS builder
 
 RUN apt-get update -y && \
-    apt-get install -y --no-install-recommends build-essential git && \
+    apt-get install -y --no-install-recommends build-essential cmake git && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

@@ -44,6 +44,8 @@ defmodule Waarn.MixProject do
       {:redix, "~> 1.5"},
       {:libcluster, "~> 3.5"},
       {:yaml_elixir, "~> 2.11"},
+      {:protobuf, "~> 0.17"},
+      {:brod, "~> 4.7"},
       {:telemetry_metrics, "~> 1.1"},
       {:telemetry_metrics_prometheus_core, "~> 1.2"},
       {:bypass, "~> 2.1", only: :test},

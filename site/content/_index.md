@@ -22,6 +22,10 @@ waarn supports round-robin, weighted, and least-latency routing across deploymen
 
 Set budgets and rate limits for virtual keys. Proxy-only sub-keys have a spend limit and expiration. Organization admins can manage users and review spend for their own organization. The Admin UI shows spend by team, user, and model and can export it to CSV.
 
+## Prompt and response sinks {#sinks}
+
+Stream prompt and response events asynchronously to Apache Kafka in binary Protobuf or JSON format. Configure sinks in `waarn.yaml`, in the Admin UI under Settings, or through the `/sink/*` Admin API, using encrypted `kafka` credentials for SASL authentication.
+
 ## Default ports {#ports}
 
 - `4000`: gateway, management, and reporting APIs; `/health` and `/ready`.

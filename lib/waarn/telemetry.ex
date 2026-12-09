@@ -105,6 +105,43 @@ defmodule Waarn.Telemetry do
         unit: {:native, :millisecond},
         tags: [:route, :label, :status],
         reporter_options: [buckets: [25, 50, 100, 200, 350, 500, 750, 1000, 2000]]
+      ),
+      counter("waarn.sink.enqueued.count",
+        event_name: [:waarn, :sink, :enqueued],
+        measurement: :count,
+        tags: [:sink, :type, :endpoint]
+      ),
+      counter("waarn.sink.published.count",
+        event_name: [:waarn, :sink, :published],
+        measurement: :count,
+        tags: [:sink, :type]
+      ),
+      counter("waarn.sink.dropped.count",
+        event_name: [:waarn, :sink, :dropped],
+        measurement: :count,
+        tags: [:sink, :type, :reason]
+      ),
+      counter("waarn.sink.failed.count",
+        event_name: [:waarn, :sink, :failed],
+        measurement: :count,
+        tags: [:sink, :type, :reason]
+      ),
+      distribution("waarn.sink.flush.duration.milliseconds",
+        event_name: [:waarn, :sink, :flush],
+        measurement: :duration,
+        unit: {:native, :millisecond},
+        tags: [:sink, :type, :result],
+        reporter_options: [buckets: [5, 10, 25, 50, 100, 250, 500, 1000, 5000]]
+      ),
+      last_value("waarn.sink.buffer.events",
+        event_name: [:waarn, :sink, :buffer],
+        measurement: :events,
+        tags: [:sink, :type]
+      ),
+      last_value("waarn.sink.buffer.bytes",
+        event_name: [:waarn, :sink, :buffer],
+        measurement: :bytes,
+        tags: [:sink, :type]
       )
     ]
   end

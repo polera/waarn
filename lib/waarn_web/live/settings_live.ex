@@ -1,13 +1,22 @@
 defmodule WaarnWeb.SettingsLive do
   use Phoenix.LiveView
 
-  alias Waarn.{Cache, Config, Credentials}
+  alias Waarn.{Cache, Config, Credentials, Sink}
 
   @impl true
   def mount(_params, _session, socket) do
     {:ok,
      socket
-     |> assign(active_tab: :settings, editing_credential: nil, editing_route: nil, notice: nil)
+     |> assign(
+       active_tab: :settings,
+       editing_credential: nil,
+       cred_provider: "openai",
+       cred_use_federated: false,
+       editing_sink_credential: nil,
+       editing_route: nil,
+       editing_sink: nil,
+       notice: nil
+     )
      |> reload()}
   end
 
@@ -161,14 +170,42 @@ defmodule WaarnWeb.SettingsLive do
   end
 
   @impl true
+  def handle_event("select_cred_provider", params, socket) do
+    provider = params["provider"] || socket.assigns.cred_provider
+
+    use_federated =
+      if federated_auth_supported?(provider) do
+        case Map.fetch(params, "use_federated_auth") do
+          {:ok, val} -> val == "true"
+          :error -> false
+        end
+      else
+        false
+      end
+
+    {:noreply, assign(socket, cred_provider: provider, cred_use_federated: use_federated)}
+  end
+
+  @impl true
   def handle_event("save_credential", params, socket) do
     name = String.trim(params["name"] || "")
     provider = String.trim(params["provider"] || "openai")
 
     if name != "" do
-      case Credentials.put_credential(name, provider, credential_secrets(params)) do
+      case Credentials.put_credential(
+             name,
+             provider,
+             provider_credential_secrets(provider, params)
+           ) do
         {:ok, _} ->
-          {:noreply, socket |> assign(notice: "Credential #{name} saved") |> reload()}
+          {:noreply,
+           socket
+           |> assign(
+             notice: "Provider credential #{name} saved",
+             cred_provider: "openai",
+             cred_use_federated: false
+           )
+           |> reload()}
 
         {:error, :invalid_credentials_path} ->
           {:noreply,
@@ -177,7 +214,7 @@ defmodule WaarnWeb.SettingsLive do
            )}
 
         {:error, _} ->
-          {:noreply, assign(socket, notice: "Unable to save credential")}
+          {:noreply, assign(socket, notice: "Unable to save provider credential")}
       end
     else
       {:noreply, assign(socket, notice: "Credential name is required")}
@@ -188,17 +225,30 @@ defmodule WaarnWeb.SettingsLive do
   def handle_event("edit_credential", %{"name" => name}, socket) do
     case Credentials.get_credential(name) do
       {:ok, cred} ->
-        {:noreply, assign(socket, editing_credential: cred, notice: nil)}
+        {:noreply,
+         assign(socket,
+           editing_credential: cred,
+           cred_provider: cred.provider,
+           cred_use_federated: cred.auth_mode in ["sts", "wif"],
+           notice: nil
+         )}
 
       {:error, :not_found} ->
         {:noreply,
-         socket |> assign(editing_credential: nil, notice: "Credential not found") |> reload()}
+         socket
+         |> assign(
+           editing_credential: nil,
+           cred_use_federated: false,
+           notice: "Credential not found"
+         )
+         |> reload()}
     end
   end
 
   @impl true
   def handle_event("cancel_edit_credential", _params, socket) do
-    {:noreply, assign(socket, editing_credential: nil)}
+    {:noreply,
+     assign(socket, editing_credential: nil, cred_provider: "openai", cred_use_federated: false)}
   end
 
   @impl true
@@ -206,17 +256,31 @@ defmodule WaarnWeb.SettingsLive do
     name = String.trim(params["name"] || "")
     provider = String.trim(params["provider"] || "openai")
 
-    case Credentials.update_credential(name, provider, credential_secrets(params)) do
+    case Credentials.update_credential(
+           name,
+           provider,
+           provider_credential_secrets(provider, params)
+         ) do
       {:ok, _} ->
         {:noreply,
          socket
-         |> assign(editing_credential: nil, notice: "Credential #{name} updated")
+         |> assign(
+           editing_credential: nil,
+           cred_provider: "openai",
+           cred_use_federated: false,
+           notice: "Provider credential #{name} updated"
+         )
          |> reload()}
 
       {:error, :not_found} ->
         {:noreply,
          socket
-         |> assign(editing_credential: nil, notice: "Credential #{name} not found")
+         |> assign(
+           editing_credential: nil,
+           cred_provider: "openai",
+           cred_use_federated: false,
+           notice: "Credential #{name} not found"
+         )
          |> reload()}
 
       {:error, :invalid_credentials_path} ->
@@ -226,7 +290,7 @@ defmodule WaarnWeb.SettingsLive do
          )}
 
       {:error, _} ->
-        {:noreply, assign(socket, notice: "Unable to update credential")}
+        {:noreply, assign(socket, notice: "Unable to update provider credential")}
     end
   end
 
@@ -241,8 +305,185 @@ defmodule WaarnWeb.SettingsLive do
 
     {:noreply,
      socket
-     |> assign(editing_credential: editing, notice: "Credential #{name} deleted")
+     |> assign(editing_credential: editing, notice: "Provider credential #{name} deleted")
      |> reload()}
+  end
+
+  @impl true
+  def handle_event("save_sink_credential", params, socket) do
+    name = String.trim(params["name"] || "")
+    provider = String.trim(params["provider"] || "kafka")
+
+    if name != "" do
+      case Credentials.put_credential(name, provider, sink_credential_secrets(params)) do
+        {:ok, _} ->
+          {:noreply, socket |> assign(notice: "Sink credential #{name} saved") |> reload()}
+
+        {:error, _} ->
+          {:noreply, assign(socket, notice: "Unable to save sink credential")}
+      end
+    else
+      {:noreply, assign(socket, notice: "Sink credential name is required")}
+    end
+  end
+
+  @impl true
+  def handle_event("edit_sink_credential", %{"name" => name}, socket) do
+    case Credentials.get_credential(name) do
+      {:ok, cred} ->
+        {:noreply, assign(socket, editing_sink_credential: cred, notice: nil)}
+
+      {:error, :not_found} ->
+        {:noreply,
+         socket
+         |> assign(editing_sink_credential: nil, notice: "Sink credential not found")
+         |> reload()}
+    end
+  end
+
+  @impl true
+  def handle_event("cancel_edit_sink_credential", _params, socket) do
+    {:noreply, assign(socket, editing_sink_credential: nil)}
+  end
+
+  @impl true
+  def handle_event("update_sink_credential", params, socket) do
+    name = String.trim(params["name"] || "")
+    provider = String.trim(params["provider"] || "kafka")
+
+    case Credentials.update_credential(name, provider, sink_credential_secrets(params)) do
+      {:ok, _} ->
+        {:noreply,
+         socket
+         |> assign(editing_sink_credential: nil, notice: "Sink credential #{name} updated")
+         |> reload()}
+
+      {:error, :not_found} ->
+        {:noreply,
+         socket
+         |> assign(editing_sink_credential: nil, notice: "Sink credential #{name} not found")
+         |> reload()}
+
+      {:error, _} ->
+        {:noreply, assign(socket, notice: "Unable to update sink credential")}
+    end
+  end
+
+  @impl true
+  def handle_event("delete_sink_credential", %{"name" => name}, socket) do
+    :ok = Credentials.delete_credential(name)
+
+    editing =
+      if socket.assigns.editing_sink_credential &&
+           socket.assigns.editing_sink_credential.name == name,
+         do: nil,
+         else: socket.assigns.editing_sink_credential
+
+    {:noreply,
+     socket
+     |> assign(editing_sink_credential: editing, notice: "Sink credential #{name} deleted")
+     |> reload()}
+  end
+
+  @impl true
+  def handle_event("save_sink", params, socket) do
+    sink_params = %{
+      "name" => String.trim(params["name"] || ""),
+      "type" => params["type"] || "kafka",
+      "enabled" => params["enabled"] == "true",
+      "format" => params["format"] || "protobuf",
+      "brokers" => params["brokers"] || "",
+      "topic" => String.trim(params["topic"] || ""),
+      "partition_key" => params["partition_key"] || "organization_id",
+      "compression" => params["compression"] || "lz4",
+      "required_acks" => params["required_acks"] || "1",
+      "credential_name" => String.trim(params["credential_name"] || ""),
+      "tls" => %{
+        "enabled" => params["tls_enabled"] == "true",
+        "ca_cert_file" => String.trim(params["tls_ca_cert_file"] || "")
+      },
+      "batch_size" => params["batch_size"],
+      "flush_interval_ms" => params["flush_interval_ms"],
+      "max_buffer_events" => params["max_buffer_events"],
+      "max_payload_bytes" => params["max_payload_bytes"],
+      "drop_policy" => params["drop_policy"] || "oldest",
+      "strip_media" => params["strip_media"] == "true",
+      "sample_rate" => params["sample_rate"],
+      "include_endpoints" => parse_sink_endpoints(params["include_endpoints"]),
+      "include_errors" => params["include_errors"] == "true",
+      "include_cache_hits" => params["include_cache_hits"] == "true"
+    }
+
+    case Config.upsert_sink(sink_params) do
+      {:ok, sink} ->
+        action = if socket.assigns.editing_sink, do: "updated", else: "created"
+
+        {:noreply,
+         socket
+         |> assign(editing_sink: nil, notice: "Sink #{sink.name} #{action}")
+         |> reload()}
+
+      {:error, reason} ->
+        {:noreply, assign(socket, notice: sink_error_message(reason))}
+    end
+  end
+
+  @impl true
+  def handle_event("edit_sink", %{"name" => name}, socket) do
+    case Config.get_sink(name) do
+      {:ok, sink} ->
+        {:noreply, assign(socket, editing_sink: sink, notice: nil)}
+
+      {:error, :not_found} ->
+        {:noreply, socket |> assign(editing_sink: nil, notice: "Sink not found") |> reload()}
+    end
+  end
+
+  @impl true
+  def handle_event("cancel_edit_sink", _params, socket) do
+    {:noreply, assign(socket, editing_sink: nil)}
+  end
+
+  @impl true
+  def handle_event("toggle_sink", %{"name" => name}, socket) do
+    case Config.get_sink(name) do
+      {:ok, sink} ->
+        case Config.upsert_sink(%{"name" => sink.name, "enabled" => not sink.enabled}) do
+          {:ok, updated} ->
+            state_label = if updated.enabled, do: "enabled", else: "disabled"
+
+            {:noreply,
+             socket |> assign(notice: "Sink #{updated.name} #{state_label}") |> reload()}
+
+          {:error, reason} ->
+            {:noreply, assign(socket, notice: sink_error_message(reason))}
+        end
+
+      {:error, :not_found} ->
+        {:noreply, socket |> assign(notice: "Sink #{name} not found") |> reload()}
+    end
+  end
+
+  @impl true
+  def handle_event("delete_sink", %{"name" => name}, socket) do
+    case Config.delete_sink(name) do
+      :ok ->
+        editing =
+          if socket.assigns.editing_sink && socket.assigns.editing_sink.name == name,
+            do: nil,
+            else: socket.assigns.editing_sink
+
+        {:noreply,
+         socket
+         |> assign(editing_sink: editing, notice: "Sink #{name} deleted")
+         |> reload()}
+
+      {:error, :not_found} ->
+        {:noreply, socket |> assign(notice: "Sink #{name} not found") |> reload()}
+
+      {:error, reason} ->
+        {:noreply, assign(socket, notice: sink_error_message(reason))}
+    end
   end
 
   @impl true
@@ -250,13 +491,18 @@ defmodule WaarnWeb.SettingsLive do
     ~H"""
     <div class="page">
       <div class="page-header">
-        <h1>Cache &amp; Guardrails</h1>
-        <span class="muted">Runtime gateway controls</span>
+        <h1>Settings</h1>
+        <span class="muted">Gateway controls, credentials, and event sinks</span>
       </div>
 
       <%= if @notice do %>
         <div class="notice"><%= @notice %></div>
       <% end %>
+
+      <div class="section-header" style="margin-top: 0;">
+        <h2>Gateway Controls</h2>
+        <span class="muted">Caching, guardrails, and Jev routing</span>
+      </div>
 
       <div class="card-grid">
         <section class="card">
@@ -310,7 +556,7 @@ defmodule WaarnWeb.SettingsLive do
               placeholder="jev-default"
             />
             <datalist id="settings-credential-names">
-              <%= for cred <- @credentials do %>
+              <%= for cred <- @provider_credentials do %>
                 <option value={cred.name} />
               <% end %>
             </datalist>
@@ -438,14 +684,25 @@ defmodule WaarnWeb.SettingsLive do
         <% end %>
       </section>
 
+      <div class="section-header">
+        <h2>Credentials</h2>
+        <span class="muted">Encrypted secrets stored separately for LLM providers and event brokers</span>
+      </div>
+
       <section class="card">
-        <h2>
-          <%= if @editing_credential,
-            do: "Edit Provider Credential (#{@editing_credential.name})",
-            else: "Provider Credentials" %>
-        </h2>
+        <div class="card-header">
+          <h2>
+            <%= if @editing_credential do %>
+              Edit Provider Credential (<span class="mono"><%= @editing_credential.name %></span>)
+            <% else %>
+              Provider Credentials <span class="badge"><%= length(@provider_credentials) %></span>
+            <% end %>
+          </h2>
+          <p>API keys and cloud credentials used by model deployments and Jev</p>
+        </div>
         <form
           id={if @editing_credential, do: "cred-form-#{@editing_credential.name}", else: "cred-form-new"}
+          phx-change="select_cred_provider"
           phx-submit={if @editing_credential, do: "update_credential", else: "save_credential"}
         >
           <div class="form-grid">
@@ -462,50 +719,95 @@ defmodule WaarnWeb.SettingsLive do
             <div>
               <label>Provider</label>
               <select name="provider">
-                <%= for provider <- ["openai", "vertex", "anthropic", "bedrock", "openrouter", "jev"] do %>
+                <%= for provider <- @provider_types do %>
                   <option
                     value={provider}
-                    selected={@editing_credential && @editing_credential.provider == provider}
+                    selected={@cred_provider == provider}
                   >
                     <%= provider %>
                   </option>
                 <% end %>
               </select>
             </div>
-            <div>
-              <label>API Key</label>
-              <input
-                name="api_key"
-                type="password"
-                placeholder={if @editing_credential, do: "Leave blank to keep existing", else: "sk-..."}
-              />
-            </div>
-            <div>
-              <label>AWS Access Key ID</label>
-              <input
-                name="aws_access_key_id"
-                placeholder={if @editing_credential, do: "Leave blank to keep existing", else: "AKIA..."}
-              />
-            </div>
-            <div>
-              <label>AWS Secret Access Key</label>
-              <input
-                name="aws_secret_access_key"
-                type="password"
-                placeholder={if @editing_credential, do: "Leave blank to keep existing", else: ""}
-              />
-            </div>
-            <div>
-              <label>GCP Credentials Path</label>
-              <input
-                name="credentials_file"
-                placeholder={if @editing_credential, do: "Leave blank to keep existing", else: "/secrets/gcp.json"}
-              />
-            </div>
+            <%= case @cred_provider do %>
+              <% "bedrock" -> %>
+                <%= if !@cred_use_federated do %>
+                  <div>
+                    <label>AWS Access Key ID</label>
+                    <input
+                      name="aws_access_key_id"
+                      placeholder={if @editing_credential, do: "Leave blank to keep existing", else: "AKIA..."}
+                    />
+                  </div>
+                  <div>
+                    <label>AWS Secret Access Key</label>
+                    <input
+                      name="aws_secret_access_key"
+                      type="password"
+                      placeholder={if @editing_credential, do: "Leave blank to keep existing", else: ""}
+                    />
+                  </div>
+                  <div>
+                    <label>AWS Session Token (optional)</label>
+                    <input
+                      name="aws_session_token"
+                      type="password"
+                      placeholder={if @editing_credential, do: "Leave blank to keep existing", else: "Optional temporary token"}
+                    />
+                  </div>
+                <% end %>
+              <% "vertex" -> %>
+                <%= if !@cred_use_federated do %>
+                  <div>
+                    <label>GCP Credentials Path</label>
+                    <input
+                      name="credentials_file"
+                      placeholder={if @editing_credential, do: "Leave blank to keep existing", else: "/secrets/gcp.json"}
+                    />
+                  </div>
+                  <div>
+                    <label>OAuth Access Token (optional)</label>
+                    <input
+                      name="access_token"
+                      type="password"
+                      placeholder={if @editing_credential, do: "Leave blank to keep existing", else: "Optional static token"}
+                    />
+                  </div>
+                <% end %>
+              <% _ -> %>
+                <div>
+                  <label>API Key</label>
+                  <input
+                    name="api_key"
+                    type="password"
+                    placeholder={api_key_placeholder(@cred_provider, @editing_credential != nil)}
+                  />
+                </div>
+            <% end %>
           </div>
+          <%= if federated_auth_supported?(@cred_provider) do %>
+            <div class="identity-toggle" style="margin-top: 0.85rem; margin-bottom: 0;">
+              <input type="hidden" name="use_federated_auth" value="false" />
+              <label for="cred-use-federated" class="checkbox-label">
+                <input
+                  id="cred-use-federated"
+                  type="checkbox"
+                  name="use_federated_auth"
+                  value="true"
+                  checked={@cred_use_federated}
+                />
+                <span><%= federated_auth_label(@cred_provider) %></span>
+              </label>
+            </div>
+            <%= if @cred_use_federated do %>
+              <div class="identity-callout">
+                <%= federated_auth_hint(@cred_provider) %>
+              </div>
+            <% end %>
+          <% end %>
           <div class="form-actions">
             <button type="submit" class="btn btn-primary">
-              <%= if @editing_credential, do: "Update Credential", else: "Save Credential" %>
+              <%= if @editing_credential, do: "Update Provider Credential", else: "Save Provider Credential" %>
             </button>
             <%= if @editing_credential do %>
               <button type="button" phx-click="cancel_edit_credential" class="btn">Cancel</button>
@@ -513,23 +815,29 @@ defmodule WaarnWeb.SettingsLive do
           </div>
         </form>
 
-        <%= if @credentials != [] do %>
+        <%= if @provider_credentials != [] do %>
           <div class="table-wrap" style="margin-top: 1rem;">
             <table>
               <thead>
                 <tr>
                   <th>Name</th>
                   <th>Provider</th>
-                  <th>Preview</th>
+                  <th>Auth / Preview</th>
                   <th class="col-actions">Actions</th>
                 </tr>
               </thead>
               <tbody>
-                <%= for cred <- @credentials do %>
+                <%= for cred <- @provider_credentials do %>
                   <tr>
                     <td class="mono"><%= cred.name %></td>
-                    <td><%= cred.provider %></td>
-                    <td class="mono"><%= cred.key_preview %></td>
+                    <td><span class="badge"><%= cred.provider %></span></td>
+                    <td>
+                      <%= if cred.auth_mode in ["sts", "wif"] do %>
+                        <span class="pill pill-ok"><%= cred.key_preview %></span>
+                      <% else %>
+                        <span class="mono"><%= cred.key_preview %></span>
+                      <% end %>
+                    </td>
                     <td class="col-actions">
                       <div class="actions">
                         <button phx-click="edit_credential" phx-value-name={cred.name} class="btn btn-sm">Edit</button>
@@ -541,20 +849,480 @@ defmodule WaarnWeb.SettingsLive do
               </tbody>
             </table>
           </div>
+        <% else %>
+          <div class="empty-state">No provider credentials configured yet.</div>
+        <% end %>
+      </section>
+
+      <div class="section-header">
+        <h2>Event Sinks</h2>
+        <span class="muted">Broker authentication and asynchronous prompt/response streaming</span>
+      </div>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>
+            <%= if @editing_sink_credential do %>
+              Edit Sink Credential (<span class="mono"><%= @editing_sink_credential.name %></span>)
+            <% else %>
+              Sink Credentials <span class="badge"><%= length(@sink_credentials) %></span>
+            <% end %>
+          </h2>
+          <p>Broker SASL authentication secrets referenced by prompt/response sinks</p>
+        </div>
+        <form
+          id={if @editing_sink_credential, do: "sink-cred-form-#{@editing_sink_credential.name}", else: "sink-cred-form-new"}
+          phx-submit={if @editing_sink_credential, do: "update_sink_credential", else: "save_sink_credential"}
+        >
+          <div class="form-grid">
+            <div>
+              <label>Name</label>
+              <input
+                name="name"
+                required
+                readonly={@editing_sink_credential != nil}
+                value={@editing_sink_credential && @editing_sink_credential.name}
+                placeholder="kafka-prod"
+              />
+            </div>
+            <div>
+              <label>Broker</label>
+              <select name="provider">
+                <%= for broker <- @sink_types do %>
+                  <option
+                    value={broker}
+                    selected={@editing_sink_credential && @editing_sink_credential.provider == broker}
+                  >
+                    <%= broker %>
+                  </option>
+                <% end %>
+              </select>
+            </div>
+            <div>
+              <label>SASL Mechanism</label>
+              <select name="sasl_mechanism">
+                <option value="scram_sha_512">SCRAM-SHA-512</option>
+                <option value="scram_sha_256">SCRAM-SHA-256</option>
+                <option value="plain">PLAIN</option>
+              </select>
+            </div>
+            <div>
+              <label>SASL Username</label>
+              <input
+                name="sasl_username"
+                placeholder={if @editing_sink_credential, do: "Leave blank to keep existing", else: "waarn-producer"}
+              />
+            </div>
+            <div>
+              <label>SASL Password</label>
+              <input
+                name="sasl_password"
+                type="password"
+                placeholder={if @editing_sink_credential, do: "Leave blank to keep existing", else: ""}
+              />
+            </div>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">
+              <%= if @editing_sink_credential, do: "Update Sink Credential", else: "Save Sink Credential" %>
+            </button>
+            <%= if @editing_sink_credential do %>
+              <button type="button" phx-click="cancel_edit_sink_credential" class="btn">Cancel</button>
+            <% end %>
+          </div>
+        </form>
+
+        <%= if @sink_credentials != [] do %>
+          <div class="table-wrap" style="margin-top: 1rem;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Broker</th>
+                  <th>Preview</th>
+                  <th class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                <%= for cred <- @sink_credentials do %>
+                  <tr>
+                    <td class="mono"><%= cred.name %></td>
+                    <td><span class="badge"><%= cred.provider %></span></td>
+                    <td class="mono"><%= cred.key_preview %></td>
+                    <td class="col-actions">
+                      <div class="actions">
+                        <button phx-click="edit_sink_credential" phx-value-name={cred.name} class="btn btn-sm">Edit</button>
+                        <button phx-click="delete_sink_credential" phx-value-name={cred.name} class="btn btn-sm btn-danger">Delete</button>
+                      </div>
+                    </td>
+                  </tr>
+                <% end %>
+              </tbody>
+            </table>
+          </div>
+        <% else %>
+          <div class="empty-state">No sink credentials configured yet.</div>
+        <% end %>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>
+            <%= if @editing_sink do %>
+              Edit Prompt/Response Sink (<span class="mono"><%= @editing_sink.name %></span>)
+            <% else %>
+              Prompt/Response Sinks <span class="badge"><%= length(@sinks) %></span>
+            <% end %>
+          </h2>
+          <p>Asynchronous event streaming in binary Protobuf or JSON format</p>
+        </div>
+        <form
+          id={if @editing_sink, do: "sink-form-#{@editing_sink.name}", else: "sink-form-new"}
+          phx-submit="save_sink"
+        >
+          <div class="form-grid">
+            <div>
+              <label>Name</label>
+              <input
+                name="name"
+                required
+                readonly={@editing_sink != nil}
+                value={@editing_sink && @editing_sink.name}
+                placeholder="analytics-kafka"
+              />
+            </div>
+            <div>
+              <label>Broker Type</label>
+              <select name="type">
+                <option value="kafka" selected={!@editing_sink || @editing_sink.type == :kafka}>kafka</option>
+              </select>
+            </div>
+            <div>
+              <label>Enabled</label>
+              <select name="enabled">
+                <option value="true" selected={!@editing_sink || @editing_sink.enabled}>Enabled</option>
+                <option value="false" selected={@editing_sink && !@editing_sink.enabled}>Disabled</option>
+              </select>
+            </div>
+            <div>
+              <label>Payload Format</label>
+              <select name="format">
+                <option value="protobuf" selected={!@editing_sink || @editing_sink.format == :protobuf}>protobuf</option>
+                <option value="json" selected={@editing_sink && @editing_sink.format == :json}>json</option>
+              </select>
+            </div>
+            <div>
+              <label>Brokers (comma-separated)</label>
+              <input
+                name="brokers"
+                required
+                value={if @editing_sink, do: Enum.join(@editing_sink.brokers, ","), else: ""}
+                placeholder="kafka:9092"
+              />
+            </div>
+            <div>
+              <label>Topic</label>
+              <input
+                name="topic"
+                required
+                value={@editing_sink && @editing_sink.topic}
+                placeholder="waarn.prompt_responses.v1"
+              />
+            </div>
+            <div>
+              <label>Sink Credential</label>
+              <select name="credential_name">
+                <option value="">None (unauthenticated)</option>
+                <%= for cred <- @sink_credentials do %>
+                  <option
+                    value={cred.name}
+                    selected={@editing_sink && @editing_sink.credential_name == cred.name}
+                  >
+                    <%= cred.name %> (<%= cred.provider %>)
+                  </option>
+                <% end %>
+              </select>
+            </div>
+            <div>
+              <label>TLS</label>
+              <select name="tls_enabled">
+                <option value="false" selected={!@editing_sink || !get_in(@editing_sink, [:tls, :enabled])}>Disabled</option>
+                <option value="true" selected={@editing_sink && get_in(@editing_sink, [:tls, :enabled])}>Enabled</option>
+              </select>
+            </div>
+          </div>
+
+          <details class="advanced-section" open={@editing_sink != nil}>
+            <summary>Delivery, Buffering &amp; Filtering</summary>
+            <div class="advanced-section-body form-grid">
+              <div>
+                <label>Partition Key</label>
+                <select name="partition_key">
+                  <%= for key <- [:organization_id, :user_id, :api_key_id, :model_name, :request_id, :random] do %>
+                    <option
+                      value={to_string(key)}
+                      selected={(@editing_sink && @editing_sink.partition_key == key) || (!@editing_sink && key == :organization_id)}
+                    >
+                      <%= key %>
+                    </option>
+                  <% end %>
+                </select>
+              </div>
+              <div>
+                <label>Compression</label>
+                <select name="compression">
+                  <%= for comp <- [:lz4, :snappy, :gzip, :none] do %>
+                    <option
+                      value={to_string(comp)}
+                      selected={(@editing_sink && @editing_sink.compression == comp) || (!@editing_sink && comp == :lz4)}
+                    >
+                      <%= comp %>
+                    </option>
+                  <% end %>
+                </select>
+              </div>
+              <div>
+                <label>Required Acks</label>
+                <select name="required_acks">
+                  <option value="1" selected={!@editing_sink || @editing_sink.required_acks == 1}>1 (leader)</option>
+                  <option value="-1" selected={@editing_sink && @editing_sink.required_acks == -1}>-1 (all ISR)</option>
+                  <option value="0" selected={@editing_sink && @editing_sink.required_acks == 0}>0 (none)</option>
+                </select>
+              </div>
+              <div>
+                <label>TLS CA Cert File (optional)</label>
+                <input
+                  name="tls_ca_cert_file"
+                  value={@editing_sink && get_in(@editing_sink, [:tls, :ca_cert_file])}
+                  placeholder="/secrets/kafka-ca.pem"
+                />
+              </div>
+              <div>
+                <label>Batch Size</label>
+                <input
+                  name="batch_size"
+                  type="number"
+                  value={if @editing_sink, do: @editing_sink.batch_size, else: 100}
+                />
+              </div>
+              <div>
+                <label>Flush Interval (ms)</label>
+                <input
+                  name="flush_interval_ms"
+                  type="number"
+                  value={if @editing_sink, do: @editing_sink.flush_interval_ms, else: 1000}
+                />
+              </div>
+              <div>
+                <label>Max Buffer Events</label>
+                <input
+                  name="max_buffer_events"
+                  type="number"
+                  value={if @editing_sink, do: @editing_sink.max_buffer_events, else: 5000}
+                />
+              </div>
+              <div>
+                <label>Max Payload Bytes</label>
+                <input
+                  name="max_payload_bytes"
+                  type="number"
+                  value={if @editing_sink, do: @editing_sink.max_payload_bytes, else: 262144}
+                />
+              </div>
+              <div>
+                <label>Drop Policy</label>
+                <select name="drop_policy">
+                  <option value="oldest" selected={!@editing_sink || @editing_sink.drop_policy == :oldest}>oldest</option>
+                  <option value="newest" selected={@editing_sink && @editing_sink.drop_policy == :newest}>newest</option>
+                </select>
+              </div>
+              <div>
+                <label>Sample Rate (0.0 - 1.0)</label>
+                <input
+                  name="sample_rate"
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  max="1"
+                  value={if @editing_sink, do: @editing_sink.sample_rate, else: 1.0}
+                />
+              </div>
+              <div>
+                <label>Endpoints (comma-separated)</label>
+                <input
+                  name="include_endpoints"
+                  value={if @editing_sink, do: Enum.map_join(@editing_sink.include_endpoints, ",", &to_string/1), else: "chat_completions,chat_completions_stream"}
+                />
+              </div>
+              <div>
+                <label>Strip Base64 Media</label>
+                <select name="strip_media">
+                  <option value="true" selected={!@editing_sink || @editing_sink.strip_media}>Enabled</option>
+                  <option value="false" selected={@editing_sink && !@editing_sink.strip_media}>Disabled</option>
+                </select>
+              </div>
+              <div>
+                <label>Include Errors</label>
+                <select name="include_errors">
+                  <option value="true" selected={!@editing_sink || @editing_sink.include_errors}>Enabled</option>
+                  <option value="false" selected={@editing_sink && !@editing_sink.include_errors}>Disabled</option>
+                </select>
+              </div>
+              <div>
+                <label>Include Cache Hits</label>
+                <select name="include_cache_hits">
+                  <option value="false" selected={!@editing_sink || !@editing_sink.include_cache_hits}>Disabled</option>
+                  <option value="true" selected={@editing_sink && @editing_sink.include_cache_hits}>Enabled</option>
+                </select>
+              </div>
+            </div>
+          </details>
+
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">
+              <%= if @editing_sink, do: "Update Sink", else: "Save Sink" %>
+            </button>
+            <%= if @editing_sink do %>
+              <button type="button" phx-click="cancel_edit_sink" class="btn">Cancel</button>
+            <% end %>
+          </div>
+        </form>
+
+        <%= if @sinks != [] do %>
+          <div class="table-wrap" style="margin-top: 1rem;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Format</th>
+                  <th>Target</th>
+                  <th>Status</th>
+                  <th>Published / Dropped</th>
+                  <th class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                <%= for sink <- @sinks do %>
+                  <% runtime = Map.get(@sink_statuses, sink.name, %{}) %>
+                  <% status = if sink.enabled, do: Map.get(runtime, :status, :starting), else: :disabled %>
+                  <tr>
+                    <td class="mono"><%= sink.name %></td>
+                    <td>
+                      <span class="badge"><%= sink.type %></span>
+                      <span class="badge"><%= sink.format %></span>
+                    </td>
+                    <td>
+                      <div class="stack-meta">
+                        <span class="mono"><%= sink.topic %></span>
+                        <span class="stack-meta-sub mono"><%= Enum.join(sink.brokers, ", ") %></span>
+                      </div>
+                    </td>
+                    <td>
+                      <span class={"pill #{sink_status_pill_class(status)}"}><%= status %></span>
+                    </td>
+                    <td class="mono">
+                      <%= Map.get(runtime, :published_count, 0) %> / <%= Map.get(runtime, :dropped_count, 0) %>
+                    </td>
+                    <td class="col-actions">
+                      <div class="actions">
+                        <button phx-click="toggle_sink" phx-value-name={sink.name} class="btn btn-sm">
+                          <%= if sink.enabled, do: "Disable", else: "Enable" %>
+                        </button>
+                        <button phx-click="edit_sink" phx-value-name={sink.name} class="btn btn-sm">Edit</button>
+                        <button phx-click="delete_sink" phx-value-name={sink.name} class="btn btn-sm btn-danger">Delete</button>
+                      </div>
+                    </td>
+                  </tr>
+                <% end %>
+              </tbody>
+            </table>
+          </div>
+        <% else %>
+          <div class="empty-state">No prompt/response sinks configured yet.</div>
         <% end %>
       </section>
     </div>
     """
   end
 
-  defp credential_secrets(params) do
+  defp federated_auth_supported?(provider), do: provider in ["bedrock", "vertex"]
+
+  defp federated_auth_label("bedrock"),
+    do: "Use AWS STS / IAM role (IRSA, EKS Pod Identity, or EC2 IMDS) instead of static keys"
+
+  defp federated_auth_label("vertex"),
+    do: "Use GCP Workload Identity Federation (WIF / ADC) instead of a service account key file"
+
+  defp federated_auth_hint("bedrock"),
+    do:
+      "No long-lived AWS access keys will be stored. Bedrock requests will authenticate using temporary STS credentials from the pod or instance IAM role."
+
+  defp federated_auth_hint("vertex"),
+    do:
+      "No service account key file or static token will be stored. Vertex requests will authenticate using short-lived tokens from Workload Identity Federation / ADC."
+
+  defp provider_credential_secrets("bedrock", %{"use_federated_auth" => "true"}),
+    do: %{"auth_mode" => "sts"}
+
+  defp provider_credential_secrets("vertex", %{"use_federated_auth" => "true"}),
+    do: %{"auth_mode" => "wif"}
+
+  defp provider_credential_secrets(_provider, params) do
     %{
+      "auth_mode" => "static",
       "api_key" => params["api_key"],
       "aws_access_key_id" => params["aws_access_key_id"],
       "aws_secret_access_key" => params["aws_secret_access_key"],
-      "credentials_file" => params["credentials_file"]
+      "aws_session_token" => params["aws_session_token"],
+      "credentials_file" => params["credentials_file"],
+      "access_token" => params["access_token"]
     }
   end
+
+  defp sink_credential_secrets(params) do
+    %{
+      "sasl_mechanism" => params["sasl_mechanism"],
+      "sasl_username" => params["sasl_username"],
+      "sasl_password" => params["sasl_password"]
+    }
+  end
+
+  defp api_key_placeholder(_provider, true), do: "Leave blank to keep existing"
+  defp api_key_placeholder("anthropic", false), do: "sk-ant-..."
+  defp api_key_placeholder("openrouter", false), do: "sk-or-..."
+  defp api_key_placeholder(_, false), do: "sk-..."
+
+  defp sink_status_pill_class(:connected), do: "pill-ok"
+  defp sink_status_pill_class(:retrying), do: "pill-warn"
+  defp sink_status_pill_class(_), do: "pill-muted"
+
+  defp parse_sink_endpoints(nil), do: []
+
+  defp parse_sink_endpoints(raw) when is_binary(raw) do
+    raw
+    |> String.split(",")
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+  end
+
+  defp parse_sink_endpoints(list) when is_list(list), do: list
+
+  defp sink_error_message(:invalid_sink_name),
+    do: "Sink name must be 1-64 alphanumeric, dot, underscore, or hyphen characters"
+
+  defp sink_error_message(:missing_brokers),
+    do: "At least one broker endpoint (host:port) is required"
+
+  defp sink_error_message({:invalid_broker, entry}),
+    do: "Invalid broker endpoint #{entry}; expected host:port"
+
+  defp sink_error_message(:missing_topic), do: "Topic is required"
+
+  defp sink_error_message(:invalid_credentials_path),
+    do: "TLS CA cert path must reside within the configured secrets directory"
+
+  defp sink_error_message(:persistence_failed), do: "Could not save sink configuration"
+  defp sink_error_message(_), do: "Unable to save sink configuration"
 
   defp reload(socket) do
     guardrails = Config.guardrails()
@@ -585,7 +1353,12 @@ defmodule WaarnWeb.SettingsLive do
       classifier: classifier,
       classifier_routes: classifier_routes,
       deployment_models: deployment_models,
-      credentials: Credentials.list_credentials(),
+      provider_types: Credentials.provider_types(),
+      sink_types: Credentials.sink_types(),
+      provider_credentials: Credentials.list_provider_credentials(),
+      sink_credentials: Credentials.list_sink_credentials(),
+      sinks: Config.sinks(),
+      sink_statuses: Sink.statuses(),
       max_tokens_limit: max_tokens_limit,
       pii_enabled: pii_enabled
     )

@@ -148,6 +148,10 @@ defmodule Waarn.StateSync do
 
   defp write_domain(domain, data) do
     :persistent_term.put({__MODULE__, domain}, data)
+
+    if domain == :settings and is_map(data) do
+      Waarn.Sink.Supervisor.reconcile(Map.get(data, :sinks, []))
+    end
   end
 
   defp read_domain(domain) when domain in @ets_domains do

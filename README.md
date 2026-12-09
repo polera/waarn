@@ -12,7 +12,8 @@ waarn is an OpenAI-compatible AI gateway built with Elixir/OTP. It provides mult
 - Automatically select models with the Jev classifier.
 - Manage virtual keys, rate limits, budgets, and upstream cost accounting.
 - Apply tenant-scoped caching and guardrails.
-- Administer organizations, teams, users, virtual keys, model deployments, routing, classifier settings, and encrypted provider credentials through a Phoenix LiveView UI.
+- Stream prompt and response events asynchronously to Apache Kafka in binary Protobuf or JSON format.
+- Administer organizations, teams, users, virtual keys, model deployments, routing, classifier settings, prompt/response sinks, and encrypted provider credentials through a Phoenix LiveView UI.
 - Explore filtered spend analytics by organization, team, user, model, and agent harness version, with CSV downloads.
 
 ## Quick start
@@ -57,6 +58,14 @@ Global and organization administrator virtual keys can also sign in with their r
 - Create proxy-only sub-keys with `POST /key/sub-key/generate`, specifying `user_email`, `max_budget_usd`, and `expires_at`. Organizations and teams can configure maximum lifetimes with `max_sub_key_ttl_seconds`.
 - Explore usage in the Admin UI, including model and agent harness/version breakdowns, filters, and CSV downloads. The `/spend/report` API provides daily spend by user and model.
 
+### Prompt and response sinks
+
+waarn can publish prompt and response events asynchronously to Apache Kafka for analytics, evaluation, and auditing. Configure sinks in `waarn.yaml`, in the Admin UI under **Settings**, or with the `/sink/list`, `/sink/info`, `/sink/set`, and `/sink/delete` Admin API endpoints.
+
+- Payloads default to binary Protobuf defined in [`priv/protos/waarn/sink/v1/prompt_response.proto`](priv/protos/waarn/sink/v1/prompt_response.proto), with JSON also supported.
+- Store Kafka SASL credentials in **Settings -> Sink Credentials** (encrypted in the credential store under the `kafka` provider) and reference them from a sink using `credential_name`.
+- `make up` starts an Apache Kafka broker alongside PostgreSQL and Valkey (`kafka:9092` inside the Compose network, `127.0.0.1:19092` on the host) and enables the `local-kafka` sink (`waarn.prompt_responses.v1`) out of the box. Override with `WAARN_KAFKA_SINK_ENABLED=false` or `WAARN_KAFKA_SINK_FORMAT=json`.
+
 ## Local development
 
 Local development requires Elixir 1.17 or later, Hex 2.6 or newer, PostgreSQL, and Valkey. Configure `DATABASE_URL` and `VALKEY_URL`, then run:
@@ -78,6 +87,7 @@ Use `mix local.hex --force` to upgrade Hex. Hex waits seven days after publicati
 | `make deps-update` | Update all dependencies |
 | `make migrate` | Apply database migrations |
 | `make run` | Start the application |
+| `make proto` | Regenerate Elixir Protobuf modules from `.proto` schemas |
 | `make test` | Run the test suite |
 | `make format` | Format the source code |
 | `make audit` | Run dependency and security audits |
