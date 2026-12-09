@@ -43,7 +43,7 @@ defmodule Waarn.MixProject do
       {:ayesql, "~> 1.1"},
       {:redix, "~> 1.5"},
       {:libcluster, "~> 3.5"},
-      {:yaml_elixir, "~> 2.11"},
+      {:yaml_elixir, "~> 2.13"},
       {:protobuf, "~> 0.17"},
       {:brod, "~> 4.7"},
       {:telemetry_metrics, "~> 1.1"},
