@@ -51,6 +51,35 @@ defmodule Waarn.ClusterTest do
            } = Config.classifier_settings()
   end
 
+  test "remote classifier provider changes do not reuse another provider's connection" do
+    original = Config.classifier_settings()
+    on_exit(fn -> Config.apply_remote_classifier_settings(original) end)
+
+    Config.apply_remote_classifier_settings(%{
+      original
+      | provider: :jev,
+        model: "private-jev-model",
+        credential_name: "jev-default",
+        api_base: "https://jev.example",
+        api_key: "local-secret"
+    })
+
+    send(
+      Waarn.Cluster,
+      {:cluster_event, :remote@node, {:classifier_settings, %{provider: :gemini, enabled: true}}}
+    )
+
+    _ = :sys.get_state(Waarn.Cluster)
+
+    assert %{
+             provider: :gemini,
+             model: "gemini-decision-2",
+             credential_name: nil,
+             api_base: "https://generativelanguage.googleapis.com",
+             api_key: nil
+           } = Config.classifier_settings()
+  end
+
   test "applies remote deployment cooldown and clear events" do
     send(Waarn.Cluster, {:cluster_event, :remote@node, {:deployment_failure, "dep-x", 1, 60_000}})
     _ = :sys.get_state(Waarn.Cluster)

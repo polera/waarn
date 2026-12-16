@@ -16,7 +16,7 @@ Sign in to the [Admin UI](http://localhost:4001/) with the master key. Set up a 
 
 ## Routing {#providers--routing}
 
-waarn supports round-robin, weighted, and least-latency routing across deployments, with retries and fallbacks. You can also use Jev to select a model based on the request.
+waarn supports round-robin, weighted, and least-latency routing across deployments, with retries and fallbacks. You can also use Jev or Gemini Decision 2 (direct or via OpenRouter) for auto-routing decisions based on the request.
 
 ## Keys and usage {#access-and-usage}
 

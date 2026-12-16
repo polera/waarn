@@ -66,6 +66,32 @@ defmodule WaarnWeb.SettingsLive do
   end
 
   @impl true
+  def handle_event("change_classifier", params, socket) do
+    current = socket.assigns.classifier
+    provider = classifier_provider(params["provider"], current.provider)
+
+    classifier =
+      current
+      |> Map.merge(%{
+        enabled: params["enabled"] == "true",
+        provider: provider,
+        timeout_ms: params["timeout_ms"] || current.timeout_ms
+      })
+      |> Map.merge(
+        if provider != current.provider do
+          %{model: classifier_default_model(provider), credential_name: nil}
+        else
+          %{
+            model: params["model"] || current.model,
+            credential_name: params["credential_name"] || current.credential_name
+          }
+        end
+      )
+
+    {:noreply, assign(socket, classifier: classifier)}
+  end
+
+  @impl true
   def handle_event("save_classifier", params, socket) do
     current = Config.classifier_settings()
 
@@ -77,24 +103,38 @@ defmodule WaarnWeb.SettingsLive do
 
     cred_name =
       case String.trim(params["credential_name"] || "") do
-        "" -> Map.get(current, :credential_name)
+        "" -> nil
+        val -> val
+      end
+
+    provider = classifier_provider(params["provider"], current.provider)
+
+    model =
+      case String.trim(params["model"] || "") do
+        "" -> classifier_default_model(provider)
         val -> val
       end
 
     settings = %{
       current
       | enabled: params["enabled"] == "true",
-        model: String.trim(params["model"] || current.model),
+        provider: provider,
+        model: model,
         credential_name: cred_name,
         timeout_ms: timeout
     }
 
+    settings =
+      if provider != current.provider,
+        do: Map.drop(settings, [:api_base, :api_key]),
+        else: settings
+
     case Config.put_classifier_settings(settings) do
       :ok ->
-        {:noreply, socket |> assign(notice: "Jev classifier settings updated") |> reload()}
+        {:noreply, socket |> assign(notice: "Classifier settings updated") |> reload()}
 
-      {:error, :persistence_failed} ->
-        {:noreply, assign(socket, notice: "Could not save Jev classifier settings")}
+      {:error, _} ->
+        {:noreply, assign(socket, notice: "Could not save classifier settings")}
     end
   end
 
@@ -501,7 +541,7 @@ defmodule WaarnWeb.SettingsLive do
 
       <div class="section-header" style="margin-top: 0;">
         <h2>Gateway Controls</h2>
-        <span class="muted">Caching, guardrails, and Jev routing</span>
+        <span class="muted">Caching, guardrails, and classifier routing</span>
       </div>
 
       <div class="card-grid">
@@ -539,21 +579,31 @@ defmodule WaarnWeb.SettingsLive do
         </section>
 
         <section class="card">
-          <h2>Jev Classifier Router</h2>
-          <form phx-submit="save_classifier">
+          <h2>Classifier Router</h2>
+          <form id="classifier-form" phx-change="change_classifier" phx-submit="save_classifier">
             <label>Enabled</label>
             <select name="enabled">
               <option value="true" selected={@classifier.enabled}>Enabled</option>
               <option value="false" selected={!@classifier.enabled}>Disabled</option>
             </select>
-            <label>Jev Model</label>
-            <input name="model" value={@classifier.model} />
+            <label>Provider</label>
+            <select name="provider">
+              <option value="jev" selected={@classifier.provider == :jev}>Jev</option>
+              <option value="gemini" selected={@classifier.provider == :gemini}>Gemini Decision 2</option>
+              <option value="openrouter" selected={@classifier.provider == :openrouter}>OpenRouter Decisions</option>
+            </select>
+            <label>Model</label>
+            <input
+              name="model"
+              value={@classifier.model}
+              placeholder={classifier_default_model(@classifier.provider)}
+            />
             <label>Credential Name</label>
             <input
               name="credential_name"
               list="settings-credential-names"
-              value={Map.get(@classifier, :credential_name)}
-              placeholder="jev-default"
+              value={Map.get(@classifier, :credential_name) || ""}
+              placeholder={classifier_credential_placeholder(@classifier.provider)}
             />
             <datalist id="settings-credential-names">
               <%= for cred <- @provider_credentials do %>
@@ -698,7 +748,7 @@ defmodule WaarnWeb.SettingsLive do
               Provider Credentials <span class="badge"><%= length(@provider_credentials) %></span>
             <% end %>
           </h2>
-          <p>API keys and cloud credentials used by model deployments and Jev</p>
+          <p>API keys and cloud credentials used by model deployments and classifiers</p>
         </div>
         <form
           id={if @editing_credential, do: "cred-form-#{@editing_credential.name}", else: "cred-form-new"}
@@ -1290,6 +1340,7 @@ defmodule WaarnWeb.SettingsLive do
   defp api_key_placeholder(_provider, true), do: "Leave blank to keep existing"
   defp api_key_placeholder("anthropic", false), do: "sk-ant-..."
   defp api_key_placeholder("openrouter", false), do: "sk-or-..."
+  defp api_key_placeholder("gemini", false), do: "AIza..."
   defp api_key_placeholder(_, false), do: "sk-..."
 
   defp sink_status_pill_class(:connected), do: "pill-ok"
@@ -1323,6 +1374,19 @@ defmodule WaarnWeb.SettingsLive do
 
   defp sink_error_message(:persistence_failed), do: "Could not save sink configuration"
   defp sink_error_message(_), do: "Unable to save sink configuration"
+
+  defp classifier_provider("gemini", _current), do: :gemini
+  defp classifier_provider("openrouter", _current), do: :openrouter
+  defp classifier_provider("jev", _current), do: :jev
+  defp classifier_provider(_, current), do: current
+
+  defp classifier_default_model(:gemini), do: "gemini-decision-2"
+  defp classifier_default_model(:openrouter), do: "google/gemini-decision-2"
+  defp classifier_default_model(:jev), do: "jev-latest"
+
+  defp classifier_credential_placeholder(:gemini), do: "gemini-default"
+  defp classifier_credential_placeholder(:openrouter), do: "openrouter-default"
+  defp classifier_credential_placeholder(:jev), do: "jev-default"
 
   defp reload(socket) do
     guardrails = Config.guardrails()

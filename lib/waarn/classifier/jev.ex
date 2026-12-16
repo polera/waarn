@@ -12,13 +12,13 @@ defmodule Waarn.Classifier.Jev do
 
       case Waarn.Security.validate_upstream_url(url) do
         :ok ->
-          model = settings[:model] || @default_model
+          model = resolve_model(settings[:model])
           timeout_ms = settings[:timeout_ms] || 750
 
           body = %{
             "model" => model,
             "state" => state,
-            "questions" => build_questions(route)
+            "questions" => Waarn.Classifier.Questions.build(route)
           }
 
           req_opts = [
@@ -47,27 +47,6 @@ defmodule Waarn.Classifier.Jev do
     end
   end
 
-  defp build_questions(route) do
-    route_question = %{
-      "type" => "choice",
-      "instructions" => route.instructions || "Select the best model tier for this request",
-      "criteria" => route.criteria || %{}
-    }
-
-    noul_questions =
-      route
-      |> Map.get(:guardrail_nouls, %{})
-      |> Map.new(fn {name, spec} ->
-        {to_string(name),
-         %{
-           "type" => "noul",
-           "instructions" => spec.instructions || to_string(name)
-         }}
-      end)
-
-    Map.put(noul_questions, "route", route_question)
-  end
-
   defp parse_response(%{"answers" => answers} = resp_body, route) when is_map(answers) do
     route_answer = Map.get(answers, "route") || %{}
 
@@ -92,6 +71,15 @@ defmodule Waarn.Classifier.Jev do
   end
 
   defp parse_response(other, _route), do: {:error, {:invalid_response, other}}
+
+  defp resolve_model(model) when is_binary(model) do
+    case String.trim(model) do
+      "" -> @default_model
+      val -> val
+    end
+  end
+
+  defp resolve_model(_), do: @default_model
 
   defp endpoint_url(nil), do: @default_base_url <> "/v1/systemone"
   defp endpoint_url(""), do: @default_base_url <> "/v1/systemone"

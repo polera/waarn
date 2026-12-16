@@ -143,6 +143,49 @@ defmodule Waarn.RoutingSettingsPersistenceTest do
     restart_config()
     assert Config.classifier_settings().enabled
     assert Config.classifier_settings().routes == %{}
+
+    assert :ok =
+             Config.put_classifier_settings(%{Config.classifier_settings() | provider: :gemini})
+
+    assert {:ok, rows} = RoutingSettings.list_routing_settings([])
+
+    assert %{settings: %{"provider" => "gemini", "model" => "gemini-decision-2"}} =
+             Enum.find(rows, &(&1.name == "classifier"))
+
+    assert {:ok, %{classifier: snapshot}} = Config.state_snapshot(:settings)
+
+    assert %{
+             provider: :gemini,
+             api_key: nil,
+             api_base: "https://generativelanguage.googleapis.com"
+           } =
+             snapshot
+
+    restart_config()
+
+    assert %{
+             provider: :gemini,
+             model: "gemini-decision-2",
+             credential_name: nil,
+             api_key: nil,
+             api_base: "https://generativelanguage.googleapis.com"
+           } = Config.classifier_settings()
+
+    assert :ok = Config.put_classifier_settings(%{Config.classifier_settings() | provider: :jev})
+    assert %{provider: :jev, api_key: "yaml-only-test-key"} = Config.classifier_settings()
+    restart_config()
+    assert %{provider: :jev, api_key: "yaml-only-test-key"} = Config.classifier_settings()
+
+    assert {:ok, _} =
+             RoutingSettings.upsert_routing_settings(
+               name: "classifier",
+               settings: %{enabled: true, model: "legacy-model", routes: %{}}
+             )
+
+    restart_config()
+
+    assert %{provider: :jev, model: "legacy-model", api_key: "yaml-only-test-key"} =
+             Config.classifier_settings()
   end
 
   defp restart_config do
