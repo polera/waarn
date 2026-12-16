@@ -178,7 +178,7 @@ defmodule Waarn.Credentials do
     |> Map.put(:encrypted_payload, encrypted)
   end
 
-  @provider_types ["openai", "vertex", "anthropic", "bedrock", "openrouter", "jev"]
+  @provider_types ["openai", "vertex", "anthropic", "bedrock", "openrouter", "jev", "gemini"]
   @sink_types ["kafka"]
 
   def provider_types, do: @provider_types
@@ -242,16 +242,41 @@ defmodule Waarn.Credentials do
   end
 
   def resolve_classifier_api_key(settings) do
-    cred_name = settings[:credential_name] || "jev-default"
+    provider = normalize_classifier_provider(settings[:provider])
+    cred_name = settings[:credential_name] || default_classifier_credential(provider)
+    expected_provider = Atom.to_string(provider)
 
-    case fetch_secrets(cred_name) do
-      {:ok, %{api_key: key}} when is_binary(key) and key != "" ->
-        key
+    stored_key =
+      case credential(cred_name) do
+        {:ok, %{provider: ^expected_provider, secrets: %{api_key: key}}}
+        when is_binary(key) and key != "" ->
+          key
 
-      _ ->
-        settings[:api_key] || System.get_env("TYPESAFE_API_KEY")
-    end
+        _ ->
+          nil
+      end
+
+    env_keys = classifier_env_keys(provider)
+
+    Enum.find([stored_key, settings[:api_key] | Enum.map(env_keys, &System.get_env/1)], fn key ->
+      is_binary(key) and key != ""
+    end)
   end
+
+  defp normalize_classifier_provider(provider) when provider in [:gemini, "gemini"], do: :gemini
+
+  defp normalize_classifier_provider(provider) when provider in [:openrouter, "openrouter"],
+    do: :openrouter
+
+  defp normalize_classifier_provider(_), do: :jev
+
+  defp default_classifier_credential(:gemini), do: "gemini-default"
+  defp default_classifier_credential(:openrouter), do: "openrouter-default"
+  defp default_classifier_credential(:jev), do: "jev-default"
+
+  defp classifier_env_keys(:gemini), do: ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+  defp classifier_env_keys(:openrouter), do: ["OPENROUTER_API_KEY"]
+  defp classifier_env_keys(:jev), do: ["TYPESAFE_API_KEY"]
 
   def apply_remote_upsert(%{encrypted_payload: encrypted} = payload) when is_binary(encrypted) do
     with {:ok, json} <- decrypt(encrypted),

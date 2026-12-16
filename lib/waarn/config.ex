@@ -29,7 +29,15 @@ defmodule Waarn.Config do
     ttl_seconds: 300
   }
 
-  @classifier_override_fields [:enabled, :model, :credential_name, :timeout_ms, :routes]
+  @classifier_override_fields [
+    :enabled,
+    :provider,
+    :model,
+    :credential_name,
+    :timeout_ms,
+    :routes
+  ]
+  @classifier_provider_fields [:model, :credential_name, :api_base, :api_key]
 
   @default_classifier_settings %{
     enabled: false,
@@ -147,6 +155,10 @@ defmodule Waarn.Config do
 
   def handle_call({:apply_remote_classifier_settings, settings}, _from, state) do
     {:reply, do_apply_remote_classifier_settings(settings), state}
+  end
+
+  def handle_call({:merge_remote_classifier_settings, settings}, _from, state) do
+    {:reply, do_merge_remote_classifier_settings(settings), state}
   end
 
   def handle_call({:upsert_classifier_route, alias_name, params}, _from, state) do
@@ -457,7 +469,9 @@ defmodule Waarn.Config do
         normalize_classifier_routes(routes, &Function.identity/1)
       end)
 
-    %{base | classifier: Map.merge(base.classifier, overrides)}
+    provider = parse_classifier_provider(Map.get(overrides, :provider, :jev))
+    overrides = Map.put(overrides, :provider, provider)
+    %{base | classifier: merge_classifier_settings(base.classifier, overrides)}
   end
 
   defp apply_settings_row(_, base), do: base
@@ -629,14 +643,35 @@ defmodule Waarn.Config do
   end
 
   defp do_put_classifier_settings(settings) do
-    merged = Map.merge(@default_classifier_settings, settings)
-    overrides = Map.take(merged, @classifier_override_fields)
+    with {:ok, provider} <- parse_classifier_provider_strict(Map.get(settings, :provider, :jev)) do
+      current = classifier_settings()
+      settings = Map.put(settings, :provider, provider)
 
-    with :ok <- Security.validate_upstream_url(merged[:api_base]),
-         :ok <- persist_routing_settings("classifier", overrides) do
-      do_apply_remote_classifier_settings(merged)
-      Waarn.Cluster.broadcast({:classifier_settings, overrides})
-      :ok
+      settings =
+        if provider != current.provider do
+          Enum.reduce(@classifier_provider_fields, settings, fn field, acc ->
+            if Map.get(acc, field) == Map.get(current, field),
+              do: Map.delete(acc, field),
+              else: acc
+          end)
+        else
+          settings
+        end
+
+      defaults =
+        if provider == current.provider,
+          do: classifier_defaults(provider),
+          else: classifier_switch_defaults(provider)
+
+      merged = Map.merge(defaults, settings)
+      overrides = Map.take(merged, @classifier_override_fields)
+
+      with :ok <- Security.validate_upstream_url(merged[:api_base]),
+           :ok <- persist_routing_settings("classifier", overrides) do
+        do_apply_remote_classifier_settings(merged)
+        Waarn.Cluster.broadcast({:classifier_settings, overrides})
+        :ok
+      end
     end
   end
 
@@ -671,10 +706,86 @@ defmodule Waarn.Config do
     end)
   end
 
+  def merge_remote_classifier_settings(settings) when is_map(settings) do
+    serialize({:merge_remote_classifier_settings, settings}, fn ->
+      do_merge_remote_classifier_settings(settings)
+    end)
+  end
+
+  defp do_merge_remote_classifier_settings(settings) do
+    merged = merge_classifier_settings(classifier_settings(), settings)
+    do_apply_remote_classifier_settings(merged)
+  end
+
   defp do_apply_remote_classifier_settings(settings) do
-    merged = Map.merge(@default_classifier_settings, settings)
+    provider = parse_classifier_provider(Map.get(settings, :provider, :jev))
+    merged = classifier_defaults(provider) |> Map.merge(settings) |> Map.put(:provider, provider)
     :persistent_term.put(@classifier_key, merged)
     :ok
+  end
+
+  defp merge_classifier_settings(base, settings) do
+    provider = parse_classifier_provider(Map.get(settings, :provider, base.provider))
+
+    base =
+      if provider == base.provider do
+        base
+      else
+        Map.merge(
+          base,
+          Map.take(classifier_switch_defaults(provider), @classifier_provider_fields)
+        )
+      end
+
+    base |> Map.merge(settings) |> Map.put(:provider, provider)
+  end
+
+  defp classifier_switch_defaults(provider) do
+    defaults = classifier_defaults(provider)
+    deployed = :persistent_term.get(@deployed_key, %{}) |> Map.get(:classifier)
+
+    if is_map(deployed) and deployed.provider == provider do
+      Map.merge(defaults, Map.take(deployed, @classifier_provider_fields))
+    else
+      defaults
+    end
+  end
+
+  defp classifier_defaults(:jev), do: @default_classifier_settings
+
+  defp classifier_defaults(:gemini) do
+    %{
+      @default_classifier_settings
+      | provider: :gemini,
+        model: "gemini-decision-2",
+        api_base: "https://generativelanguage.googleapis.com"
+    }
+  end
+
+  defp classifier_defaults(:openrouter) do
+    %{
+      @default_classifier_settings
+      | provider: :openrouter,
+        model: "google/gemini-decision-2",
+        api_base: "https://openrouter.ai/api/v1"
+    }
+  end
+
+  defp parse_classifier_provider_strict(provider) when provider in [:jev, "jev"], do: {:ok, :jev}
+
+  defp parse_classifier_provider_strict(provider) when provider in [:gemini, "gemini"],
+    do: {:ok, :gemini}
+
+  defp parse_classifier_provider_strict(provider) when provider in [:openrouter, "openrouter"],
+    do: {:ok, :openrouter}
+
+  defp parse_classifier_provider_strict(_), do: {:error, :unsupported_classifier_provider}
+
+  defp parse_classifier_provider(provider) do
+    case parse_classifier_provider_strict(provider) do
+      {:ok, parsed} -> parsed
+      {:error, reason} -> raise ArgumentError, "#{reason}: #{inspect(provider)}"
+    end
   end
 
   def classifier_settings do
@@ -1392,9 +1503,9 @@ defmodule Waarn.Config do
 
     classifier_aliases =
       case classifier_settings() do
-        %{enabled: true, routes: routes} when is_map(routes) ->
+        %{enabled: true, provider: provider, routes: routes} when is_map(routes) ->
           Enum.map(routes, fn {alias_name, _route} ->
-            %{model_name: alias_name, provider: :jev, model: "jev"}
+            %{model_name: alias_name, provider: provider, model: to_string(provider)}
           end)
 
         _ ->
@@ -1499,12 +1610,15 @@ defmodule Waarn.Config do
   defp normalize_classifier_settings(nil), do: @default_classifier_settings
 
   defp normalize_classifier_settings(raw) when is_map(raw) do
+    provider = raw["provider"] |> interpolate() |> Kernel.||(:jev) |> parse_classifier_provider()
+    defaults = classifier_defaults(provider)
+
     %{
       enabled: raw["enabled"] == true,
-      provider: :jev,
-      model: interpolate(raw["model"] || @default_classifier_settings.model),
+      provider: provider,
+      model: interpolate(raw["model"] || defaults.model),
       credential_name: interpolate(raw["credential_name"]),
-      api_base: interpolate(raw["api_base"] || @default_classifier_settings.api_base),
+      api_base: interpolate(raw["api_base"] || defaults.api_base),
       api_key: interpolate(raw["api_key"]),
       timeout_ms: parse_int(raw["timeout_ms"], @default_classifier_settings.timeout_ms),
       cache_ttl_seconds:

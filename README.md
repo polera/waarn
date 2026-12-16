@@ -9,7 +9,7 @@ waarn is an OpenAI-compatible AI gateway built with Elixir/OTP. It provides mult
 ## Features
 
 - Route requests to OpenAI, Google Cloud Vertex AI, Anthropic, AWS Bedrock, and OpenRouter.
-- Automatically select models with the Jev classifier.
+- Automatically select models for auto routing with Jev or Gemini Decision 2 (direct or via OpenRouter).
 - Manage virtual keys, rate limits, budgets, and upstream cost accounting.
 - Apply tenant-scoped caching and guardrails.
 - Stream prompt and response events asynchronously to Apache Kafka in binary Protobuf or JSON format.

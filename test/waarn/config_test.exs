@@ -14,6 +14,103 @@ defmodule Waarn.ConfigTest do
     :ok
   end
 
+  @tag :tmp_dir
+  test "classifier YAML normalizes provider and uses provider-specific defaults", %{tmp_dir: dir} do
+    path = Path.join(dir, "classifier.yaml")
+
+    File.write!(path, "classifier_settings:\n  provider: gemini\n  enabled: true\n")
+    {_, _, _, _, gemini} = Config.load_file(path)
+
+    assert %{
+             enabled: true,
+             provider: :gemini,
+             model: "gemini-decision-2",
+             credential_name: nil,
+             api_base: "https://generativelanguage.googleapis.com",
+             api_key: nil
+           } = gemini
+
+    File.write!(path, """
+    classifier_settings:
+      provider: gemini
+      model: custom-gemini
+      api_base: https://gemini.example
+      api_key: local-gemini-key
+      credential_name: custom-gemini-credential
+    """)
+
+    {_, _, _, _, custom} = Config.load_file(path)
+
+    assert %{
+             provider: :gemini,
+             model: "custom-gemini",
+             api_base: "https://gemini.example",
+             api_key: "local-gemini-key",
+             credential_name: "custom-gemini-credential"
+           } = custom
+
+    File.write!(path, "classifier_settings:\n  enabled: true\n")
+    {_, _, _, _, jev} = Config.load_file(path)
+    assert %{provider: :jev, model: "jev-latest", api_base: "https://api.typesafe.ai"} = jev
+
+    File.write!(path, "classifier_settings:\n  provider: invalid\n")
+    assert_raise ArgumentError, fn -> Config.load_file(path) end
+  end
+
+  test "switching classifier providers resets inherited connection settings" do
+    original = Config.classifier_settings()
+    on_exit(fn -> Config.put_classifier_settings(original) end)
+
+    assert :ok =
+             Config.put_classifier_settings(%{
+               enabled: true,
+               provider: :jev,
+               model: "private-jev-model",
+               credential_name: "private-jev-credential",
+               api_base: "https://jev.example",
+               api_key: "jev-secret",
+               routes: %{"auto" => %{default_model: "fallback"}}
+             })
+
+    current = Config.classifier_settings()
+    assert :ok = Config.put_classifier_settings(%{current | provider: :gemini})
+
+    assert %{
+             provider: :gemini,
+             model: "gemini-decision-2",
+             credential_name: nil,
+             api_base: "https://generativelanguage.googleapis.com",
+             api_key: nil,
+             routes: %{"auto" => _}
+           } = Config.classifier_settings()
+
+    assert [%{provider: :gemini, model_name: "auto"}] = Config.list_models()
+
+    assert {:error, :unsupported_classifier_provider} =
+             Config.put_classifier_settings(%{provider: :other})
+
+    assert Config.classifier_settings().provider == :gemini
+
+    gemini = %{
+      Config.classifier_settings()
+      | model: "custom-gemini",
+        credential_name: "gemini-credential",
+        api_base: "https://gemini.example",
+        api_key: "gemini-secret"
+    }
+
+    assert :ok = Config.put_classifier_settings(gemini)
+    assert :ok = Config.put_classifier_settings(%{gemini | provider: :jev})
+
+    assert %{
+             provider: :jev,
+             model: "jev-latest",
+             credential_name: nil,
+             api_base: "https://api.typesafe.ai",
+             api_key: nil
+           } = Config.classifier_settings()
+  end
+
   test "YAML deployments receive deterministic valid UUIDs" do
     {models_a, _, _, _, _} = Config.load_file("waarn.yaml")
     {models_b, _, _, _, _} = Config.load_file("waarn.yaml")

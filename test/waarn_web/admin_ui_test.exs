@@ -1206,6 +1206,149 @@ defmodule WaarnWeb.AdminUITest do
     assert {:ok, %{auth_mode: "sts"}} = Credentials.fetch_secrets("bedrock-sts")
   end
 
+  test "selects and saves the classifier router provider in SettingsLive", %{conn: conn} do
+    :ok =
+      Config.put_classifier_settings(%{
+        provider: :jev,
+        model: "custom-jev",
+        credential_name: "jev-secret",
+        api_base: "https://api.typesafe.ai",
+        api_key: "old-jev-key"
+      })
+
+    {:ok, view, html} = live(conn, "/settings")
+
+    assert html =~ "Classifier Router"
+
+    assert has_element?(
+             view,
+             "form[phx-submit='save_classifier'] option[value='jev'][selected]",
+             "Jev"
+           )
+
+    assert has_element?(
+             view,
+             "form[phx-submit='save_classifier'] option[value='gemini']",
+             "Gemini Decision 2"
+           )
+
+    assert has_element?(
+             view,
+             "form[phx-submit='save_classifier'] option[value='openrouter']",
+             "OpenRouter Decisions"
+           )
+
+    view
+    |> form("form[phx-submit='save_classifier']", %{
+      "enabled" => "true",
+      "provider" => "jev",
+      "model" => "custom-jev",
+      "credential_name" => "jev-secret",
+      "timeout_ms" => "1200"
+    })
+    |> render_change()
+
+    view
+    |> form("form[phx-submit='save_classifier']", %{
+      "enabled" => "true",
+      "provider" => "gemini",
+      "model" => "custom-jev",
+      "credential_name" => "jev-secret",
+      "timeout_ms" => "1200"
+    })
+    |> render_change()
+
+    assert has_element?(
+             view,
+             "form[phx-submit='save_classifier'] input[name='model'][value='gemini-decision-2'][placeholder='gemini-decision-2']"
+           )
+
+    assert has_element?(
+             view,
+             "form[phx-submit='save_classifier'] input[name='credential_name'][value=''][placeholder='gemini-default']"
+           )
+
+    assert has_element?(
+             view,
+             "form[phx-submit='save_classifier'] input[name='timeout_ms'][value='1200']"
+           )
+
+    assert has_element?(view, "form[phx-submit='save_classifier'] option[value='true'][selected]")
+
+    updated_html =
+      view
+      |> form("form[phx-submit='save_classifier']", %{
+        "enabled" => "true",
+        "provider" => "gemini",
+        "model" => "   ",
+        "credential_name" => "gemini-default",
+        "timeout_ms" => "1200"
+      })
+      |> render_submit()
+
+    assert updated_html =~ "Classifier settings updated"
+
+    assert %{
+             enabled: true,
+             provider: :gemini,
+             model: "gemini-decision-2",
+             credential_name: "gemini-default",
+             api_base: "https://generativelanguage.googleapis.com",
+             api_key: nil,
+             timeout_ms: 1200
+           } = Config.classifier_settings()
+
+    assert has_element?(
+             view,
+             "form[phx-submit='save_classifier'] option[value='gemini'][selected]"
+           )
+
+    assert has_element?(
+             view,
+             "form[phx-submit='save_classifier'] input[name='model'][value='gemini-decision-2']"
+           )
+
+    view
+    |> form("form[phx-submit='save_classifier']", %{
+      "enabled" => "false",
+      "provider" => "jev",
+      "model" => "gemini-decision-2",
+      "credential_name" => "gemini-default",
+      "timeout_ms" => "750"
+    })
+    |> render_change()
+
+    assert has_element?(
+             view,
+             "form[phx-submit='save_classifier'] input[name='model'][value='jev-latest']"
+           )
+
+    assert has_element?(
+             view,
+             "form[phx-submit='save_classifier'] input[name='credential_name'][value=''][placeholder='jev-default']"
+           )
+
+    view
+    |> form("form[phx-submit='save_classifier']", %{
+      "enabled" => "false",
+      "provider" => "jev",
+      "model" => "jev-latest",
+      "credential_name" => "jev-default",
+      "timeout_ms" => "750"
+    })
+    |> render_submit()
+
+    assert %{
+             enabled: false,
+             provider: :jev,
+             model: "jev-latest",
+             credential_name: "jev-default",
+             timeout_ms: 750
+           } = Config.classifier_settings()
+
+    assert has_element?(view, "form[phx-submit='save_classifier'] option[value='jev'][selected]")
+  end
+
   test "updates router settings in ModelsLive and manages classifier routes in SettingsLive", %{
     conn: conn
   } do

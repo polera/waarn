@@ -135,7 +135,7 @@ defmodule Waarn.Cluster do
   end
 
   defp apply_event({:classifier_settings, settings}) do
-    Config.apply_remote_classifier_settings(Map.merge(Config.classifier_settings(), settings))
+    Config.merge_remote_classifier_settings(settings)
   end
 
   defp apply_event({:sinks, sinks}) do

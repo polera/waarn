@@ -605,12 +605,7 @@ defmodule Waarn.Router do
   end
 
   defp record_spend(deployment, resp, latency_ms, status, opts, reason \\ nil) do
-    usage =
-      case resp do
-        %{"usage" => u} when is_map(u) -> u
-        %{usage: u} when is_map(u) -> u
-        _ -> %{}
-      end
+    usage = extract_usage(resp)
 
     trusted_cost =
       if deployment.provider == :openrouter or Map.get(deployment, :trust_upstream_cost, false) do
@@ -640,6 +635,18 @@ defmodule Waarn.Router do
     Process.put(:waarn_last_dispatch, %{deployment: deployment, entry: entry})
     entry
   end
+
+  defp extract_usage(%{"usage" => u}) when is_map(u) and map_size(u) > 0, do: u
+  defp extract_usage(%{usage: u}) when is_map(u) and map_size(u) > 0, do: u
+
+  defp extract_usage({inner, state}) do
+    case extract_usage(inner) do
+      u when map_size(u) > 0 -> u
+      _ -> extract_usage(state)
+    end
+  end
+
+  defp extract_usage(_), do: %{}
 
   defp emit_sink_event(endpoint, data) do
     opts = Map.get(data, :opts, [])

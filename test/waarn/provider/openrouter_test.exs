@@ -163,6 +163,97 @@ defmodule Waarn.Provider.OpenRouterTest do
              SpendLogger.list_recent(5)
   end
 
+  test "records OpenRouter streaming tokens and cost when sink capture and PII redaction are enabled" do
+    bypass = Bypass.open()
+    prev_guardrails = Config.guardrails()
+    prev_sinks = Config.sinks()
+
+    on_exit(fn ->
+      Config.put_guardrails(prev_guardrails)
+      Enum.each(Config.sinks(), &Config.delete_sink(&1.name))
+      Enum.each(prev_sinks, &Config.upsert_sink/1)
+    end)
+
+    Config.put_guardrails([%{type: :pii_redaction, enabled: true}])
+
+    assert {:ok, _} =
+             Config.upsert_sink(%{
+               "name" => "openrouter-stream-sink",
+               "type" => "kafka",
+               "enabled" => true,
+               "format" => "json",
+               "topic" => "waarn.test.stream",
+               "brokers" => ["127.0.0.1:9092"],
+               "endpoints" => ["chat_completions_stream"]
+             })
+
+    Config.put_models([
+      %{
+        id: "or-stream-sink-1",
+        model_name: "or-stream-sink",
+        provider: :openrouter,
+        model: "google/gemini-4-neon",
+        api_base: "http://localhost:#{bypass.port}/api/v1",
+        api_key: "or-key"
+      }
+    ])
+
+    Bypass.expect_once(bypass, "POST", "/api/v1/chat/completions", fn conn ->
+      sse =
+        "data: " <>
+          Jason.encode!(%{
+            "id" => "gen-or-s2",
+            "object" => "chat.completion.chunk",
+            "model" => "google/gemini-4-neon",
+            "choices" => [%{"index" => 0, "delta" => %{"content" => "hello"}}],
+            "usage" => %{
+              "prompt_tokens" => 120,
+              "completion_tokens" => 30,
+              "total_tokens" => 150,
+              "cost" => 0.00045
+            }
+          }) <> "\n\ndata: [DONE]\n\n"
+
+      conn
+      |> Plug.Conn.put_resp_content_type("text/event-stream")
+      |> Plug.Conn.resp(200, sse)
+    end)
+
+    assert {:ok, _acc} =
+             Router.chat_completion_stream(
+               %{
+                 "model" => "or-stream-sink",
+                 "messages" => [%{"role" => "user", "content" => "hi"}]
+               },
+               %{chunks: [], usage: %{}},
+               fn chunk, %{chunks: acc_chunks, usage: acc_usage} ->
+                 usage =
+                   case chunk do
+                     "data: " <> rest ->
+                       case Jason.decode(String.trim(rest)) do
+                         {:ok, %{"usage" => u}} when is_map(u) -> u
+                         _ -> nil
+                       end
+
+                     _ ->
+                       nil
+                   end
+
+                 {:ok, %{chunks: acc_chunks ++ [chunk], usage: usage || acc_usage}}
+               end
+             )
+
+    assert [
+             %{
+               model_name: "or-stream-sink",
+               spend_usd: 0.00045,
+               prompt_tokens: 120,
+               completion_tokens: 30,
+               total_tokens: 150
+             }
+           ] = SpendLogger.list_recent(5)
+  end
+
   test "Pricing.lookup strips vendor prefixes as fallback when upstream cost is absent" do
     assert Pricing.lookup("openai/gpt-4o-mini") == {0.15, 0.60}
     assert Pricing.lookup("google/gemini-2.5-flash") == {0.15, 0.60}
