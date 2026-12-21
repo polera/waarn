@@ -231,4 +231,49 @@ defmodule Waarn.Provider.VertexTest do
     assert get_in(resp, ["data", Access.at(1), "embedding"]) == [0.3, 0.4]
     assert resp["usage"] == %{"prompt_tokens" => 5, "total_tokens" => 5}
   end
+
+  test "maps reasoning_effort and nested reasoning.effort to Vertex thinkingConfig and reports thought tokens" do
+    base = %{"messages" => [%{"role" => "user", "content" => "Solve this"}]}
+
+    assert Vertex.translate_chat_request(base)["generationConfig"] == nil
+
+    assert Vertex.translate_chat_request(Map.put(base, "reasoning_effort", "xhigh"))[
+             "generationConfig"
+           ] == %{"thinkingConfig" => %{"thinkingLevel" => "XHIGH"}}
+
+    assert Vertex.translate_chat_request(Map.put(base, "reasoning_effort", "minimal"))[
+             "generationConfig"
+           ] == %{"thinkingConfig" => %{"thinkingLevel" => "MINIMAL"}}
+
+    assert Vertex.translate_chat_request(Map.put(base, "reasoning", %{"effort" => "low"}))[
+             "generationConfig"
+           ] == %{"thinkingConfig" => %{"thinkingLevel" => "LOW"}}
+
+    assert Vertex.translate_chat_request(Map.put(base, "reasoning_effort", "   "))[
+             "generationConfig"
+           ] == nil
+
+    resp =
+      Vertex.translate_chat_response(
+        %{
+          "candidates" => [
+            %{"content" => %{"parts" => [%{"text" => "42"}]}, "finishReason" => "STOP"}
+          ],
+          "usageMetadata" => %{
+            "promptTokenCount" => 10,
+            "candidatesTokenCount" => 5,
+            "thoughtsTokenCount" => 128,
+            "totalTokenCount" => 143
+          }
+        },
+        "gemini-4-helium"
+      )
+
+    assert resp["usage"] == %{
+             "prompt_tokens" => 10,
+             "completion_tokens" => 5,
+             "total_tokens" => 143,
+             "completion_tokens_details" => %{"reasoning_tokens" => 128}
+           }
+  end
 end

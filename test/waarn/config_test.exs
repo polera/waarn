@@ -126,6 +126,73 @@ defmodule Waarn.ConfigTest do
     end)
   end
 
+  @tag :tmp_dir
+  test "YAML model_info normalizes capabilities and upsert_deployment preserves them", %{
+    tmp_dir: dir
+  } do
+    path = Path.join(dir, "models.yaml")
+
+    File.write!(path, """
+    model_list:
+      - model_name: gemini-4-helium
+        params:
+          provider: vertex
+          model: gemini-4-helium
+          project_id: proj-1
+          location: global
+        model_info:
+          supports_reasoning: true
+          supports_function_calling: "true"
+          supports_vision: false
+          max_input_tokens: 1048576
+          max_output_tokens: 0
+          input_cost_per_token: 0.0000015
+          output_cost_per_token: -1
+          reasoning_effort_levels: ["Minimal", "low", "LOW", "xhigh", ""]
+          default_reasoning_effort: "High"
+    """)
+
+    {models, _, _, _, _} = Config.load_file(path)
+    [deployment] = Map.fetch!(models, "gemini-4-helium")
+
+    assert deployment.model_info == %{
+             "supports_reasoning" => true,
+             "supports_function_calling" => true,
+             "supports_vision" => false,
+             "max_input_tokens" => 1_048_576,
+             "input_cost_per_token" => 1.5e-6,
+             "reasoning_effort_levels" => ["minimal", "low", "xhigh"],
+             "default_reasoning_effort" => "high"
+           }
+
+    assert {:ok, created} =
+             Config.upsert_deployment(%{
+               model_name: "gemini-4-helium",
+               provider: :vertex,
+               model: "gemini-4-helium",
+               project_id: "proj-1",
+               location: "global",
+               model_info: deployment.model_info
+             })
+
+    assert {:ok, updated} =
+             Config.upsert_deployment(%{
+               id: created.id,
+               location: "us-central1"
+             })
+
+    assert updated.location == "us-central1"
+    assert updated.model_info == deployment.model_info
+
+    assert {:ok, replaced} =
+             Config.upsert_deployment(%{
+               id: created.id,
+               model_info: %{"reasoning_effort_levels" => ["low", "high"]}
+             })
+
+    assert replaced.model_info == %{"reasoning_effort_levels" => ["low", "high"]}
+  end
+
   test "the default config routes to bundled models with token pricing" do
     {models, router, _, _, classifier} = Config.load_file("waarn.yaml")
     %{default_model: default_model, label_map: label_map} = classifier.routes["auto"]

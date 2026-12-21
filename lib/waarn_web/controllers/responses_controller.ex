@@ -86,6 +86,11 @@ defmodule WaarnWeb.ResponsesController do
     |> maybe_put("max_tokens", params["max_output_tokens"])
     |> maybe_put("tools", params["tools"])
     |> maybe_put("tool_choice", params["tool_choice"])
+    |> maybe_put("reasoning", params["reasoning"])
+    |> maybe_put(
+      "reasoning_effort",
+      params["reasoning_effort"] || get_in(params, ["reasoning", "effort"])
+    )
   end
 
   defp to_responses_payload(chat_resp) do

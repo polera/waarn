@@ -58,7 +58,10 @@ defmodule Waarn.Cache do
         "stop",
         "tools",
         "tool_choice",
-        "response_format"
+        "response_format",
+        "reasoning_effort",
+        "reasoning",
+        "thinking"
       ])
       |> canonical_json()
 

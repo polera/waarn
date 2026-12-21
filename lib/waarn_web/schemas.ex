@@ -34,7 +34,9 @@ defmodule WaarnWeb.Schemas do
         stop: %Schema{},
         tools: %Schema{type: :array, items: %Schema{type: :object}},
         tool_choice: %Schema{},
-        response_format: %Schema{type: :object}
+        response_format: %Schema{type: :object},
+        reasoning_effort: %Schema{type: :string},
+        reasoning: %Schema{type: :object}
       },
       required: [:model, :messages]
     })
@@ -113,6 +115,18 @@ defmodule WaarnWeb.Schemas do
     })
   end
 
+  defmodule ModelInfoResponse do
+    require OpenApiSpex
+
+    OpenApiSpex.schema(%{
+      title: "ModelInfoResponse",
+      type: :object,
+      properties: %{
+        data: %Schema{type: :array, items: %Schema{type: :object}}
+      }
+    })
+  end
+
   defmodule HealthResponse do
     require OpenApiSpex
 
@@ -137,7 +151,9 @@ defmodule WaarnWeb.Schemas do
         instructions: %Schema{type: :string},
         max_output_tokens: %Schema{type: :integer},
         temperature: %Schema{type: :number},
-        tools: %Schema{type: :array, items: %Schema{type: :object}}
+        tools: %Schema{type: :array, items: %Schema{type: :object}},
+        reasoning_effort: %Schema{type: :string},
+        reasoning: %Schema{type: :object}
       },
       required: [:model, :input]
     })
