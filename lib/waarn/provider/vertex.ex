@@ -366,9 +366,28 @@ defmodule Waarn.Provider.Vertex do
       |> maybe_put("maxOutputTokens", params["max_tokens"] || params["max_completion_tokens"])
       |> maybe_put("stopSequences", normalize_stop(params["stop"]))
       |> maybe_put_response_format(params["response_format"])
+      |> maybe_put_thinking_config(params)
 
     if map_size(config) == 0, do: nil, else: config
   end
+
+  defp maybe_put_thinking_config(config, params) do
+    effort = params["reasoning_effort"] || get_in(params, ["reasoning", "effort"])
+
+    case normalize_thinking_level(effort) do
+      nil -> config
+      level -> Map.put(config, "thinkingConfig", %{"thinkingLevel" => level})
+    end
+  end
+
+  defp normalize_thinking_level(level) when is_binary(level) do
+    case level |> String.trim() |> String.upcase() do
+      "" -> nil
+      normalized -> normalized
+    end
+  end
+
+  defp normalize_thinking_level(_), do: nil
 
   defp maybe_put_response_format(config, %{"type" => "json_object"}) do
     Map.put(config, "responseMimeType", "application/json")
@@ -472,11 +491,19 @@ defmodule Waarn.Provider.Vertex do
     completion = Map.get(usage, "candidatesTokenCount", 0)
     total = Map.get(usage, "totalTokenCount", prompt + completion)
 
-    %{
+    base = %{
       "prompt_tokens" => prompt,
       "completion_tokens" => completion,
       "total_tokens" => total
     }
+
+    case Map.get(usage, "thoughtsTokenCount") do
+      thoughts when is_integer(thoughts) ->
+        Map.put(base, "completion_tokens_details", %{"reasoning_tokens" => thoughts})
+
+      _ ->
+        base
+    end
   end
 
   defp maybe_translate_usage(nil), do: nil

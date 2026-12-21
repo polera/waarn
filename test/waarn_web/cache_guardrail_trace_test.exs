@@ -70,6 +70,12 @@ defmodule WaarnWeb.CacheGuardrailTraceTest do
     assert get_resp_header(second, "x-waarn-cache") == ["HIT"]
     assert json_response(second, 200)["id"] == "chatcmpl-cached"
 
+    low_key = Cache.cache_key(:chat, Map.put(payload, "reasoning_effort", "low"))
+    xhigh_key = Cache.cache_key(:chat, Map.put(payload, "reasoning_effort", "xhigh"))
+    nested_key = Cache.cache_key(:chat, Map.put(payload, "reasoning", %{"effort" => "xhigh"}))
+    refute low_key == xhigh_key
+    refute xhigh_key == nested_key
+
     Bypass.expect_once(bypass, "POST", "/v1/chat/completions", fn upstream ->
       upstream
       |> Plug.Conn.put_resp_content_type("application/json")

@@ -29,6 +29,7 @@ defmodule WaarnWeb.Router do
     pipe_through [:api, :proxy_auth]
 
     get "/models", ModelsController, :index
+    get "/model/info", ModelsController, :info
     post "/chat/completions", ChatController, :create
     post "/embeddings", EmbeddingsController, :create
     post "/responses", ResponsesController, :create

@@ -52,6 +52,7 @@ defmodule WaarnWeb.GatewayTest do
     assert Map.has_key?(spec["paths"], "/v1/chat/completions")
     assert Map.has_key?(spec["paths"], "/v1/embeddings")
     assert Map.has_key?(spec["paths"], "/v1/models")
+    assert Map.has_key?(spec["paths"], "/v1/model/info")
     assert Map.has_key?(spec["paths"], "/v1/responses")
     assert Map.has_key?(spec["paths"], "/v1/messages")
 
@@ -67,6 +68,118 @@ defmodule WaarnWeb.GatewayTest do
     assert resp["object"] == "list"
     ids = Enum.map(resp["data"], & &1["id"]) |> Enum.sort()
     assert ids == ["gpt-alias", "vertex-alias"]
+  end
+
+  test "GET /v1/model/info returns LiteLLM-shaped metadata including reasoning effort levels", %{
+    conn: conn,
+    bypass: bypass
+  } do
+    Waarn.Config.put_models([
+      %{
+        model_name: "gemini-4-helium",
+        provider: :vertex,
+        model: "gemini-4-helium",
+        project_id: "proj-1",
+        location: "global",
+        api_base: "http://localhost:#{bypass.port}",
+        access_token: "ya29.test",
+        headers: %{},
+        model_info: %{
+          "supports_function_calling" => true,
+          "supports_vision" => true,
+          "supports_pdf_input" => true,
+          "max_input_tokens" => 1_048_576,
+          "max_output_tokens" => 65_536,
+          "reasoning_effort_levels" => ["minimal", "low", "medium", "high", "xhigh"],
+          "default_reasoning_effort" => "high"
+        }
+      },
+      %{
+        model_name: "gpt-alias",
+        provider: :openai,
+        model: "gpt-4o-mini",
+        api_base: "http://localhost:#{bypass.port}/v1",
+        api_key: "sk-test",
+        headers: %{}
+      }
+    ])
+
+    resp = conn |> get("/v1/model/info") |> json_response(200)
+    by_name = Map.new(resp["data"], &{&1["model_name"], &1})
+
+    helium = Map.fetch!(by_name, "gemini-4-helium")
+    assert helium["litellm_params"] == %{"model" => "vertex/gemini-4-helium"}
+    assert helium["model_info"]["id"] == "gemini-4-helium"
+    assert helium["model_info"]["mode"] == "chat"
+    assert helium["model_info"]["supports_reasoning"] == true
+    assert helium["model_info"]["supports_function_calling"] == true
+    assert helium["model_info"]["supports_vision"] == true
+    assert helium["model_info"]["supports_pdf_input"] == true
+    assert helium["model_info"]["max_input_tokens"] == 1_048_576
+    assert helium["model_info"]["max_output_tokens"] == 65_536
+
+    assert helium["model_info"]["reasoning_effort_levels"] == [
+             "minimal",
+             "low",
+             "medium",
+             "high",
+             "xhigh"
+           ]
+
+    assert helium["model_info"]["default_reasoning_effort"] == "high"
+    assert "reasoning_effort" in helium["model_info"]["supported_openai_params"]
+    refute Map.has_key?(helium["model_info"], "input_cost_per_token")
+
+    gpt = Map.fetch!(by_name, "gpt-alias")
+    assert gpt["litellm_params"] == %{"model" => "openai/gpt-4o-mini"}
+    assert gpt["model_info"]["mode"] == "chat"
+    assert_in_delta gpt["model_info"]["input_cost_per_token"], 0.15 / 1_000_000.0, 1.0e-12
+    assert_in_delta gpt["model_info"]["output_cost_per_token"], 0.60 / 1_000_000.0, 1.0e-12
+  end
+
+  test "POST /v1/responses forwards reasoning.effort to Vertex thinkingConfig", %{
+    conn: conn,
+    bypass: bypass
+  } do
+    path =
+      "/v1/projects/proj-1/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent"
+
+    Bypass.expect_once(bypass, "POST", path, fn upstream ->
+      {:ok, raw, upstream} = Plug.Conn.read_body(upstream)
+      body = Jason.decode!(raw)
+
+      assert body["generationConfig"]["thinkingConfig"] == %{"thinkingLevel" => "XHIGH"}
+
+      upstream
+      |> Plug.Conn.put_resp_content_type("application/json")
+      |> Plug.Conn.resp(
+        200,
+        Jason.encode!(%{
+          "candidates" => [
+            %{
+              "content" => %{"role" => "model", "parts" => [%{"text" => "reasoned"}]},
+              "finishReason" => "STOP"
+            }
+          ],
+          "usageMetadata" => %{
+            "promptTokenCount" => 3,
+            "candidatesTokenCount" => 2,
+            "totalTokenCount" => 5
+          }
+        })
+      )
+    end)
+
+    resp =
+      conn
+      |> post("/v1/responses", %{
+        "model" => "vertex-alias",
+        "input" => "think hard",
+        "reasoning" => %{"effort" => "xhigh"}
+      })
+      |> json_response(200)
+
+    assert resp["output_text"] == "reasoned"
   end
 
   test "POST /v1/chat/completions returns 404 for unknown model", %{conn: conn} do

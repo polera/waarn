@@ -316,7 +316,8 @@ defmodule Waarn.Config do
               ),
               0
             ),
-          headers: (existing && Map.get(existing, :headers)) || %{}
+          headers: (existing && Map.get(existing, :headers)) || %{},
+          model_info: resolve_model_info(params, existing)
         }
 
         with :ok <- persist_deployment_upsert(entry) do
@@ -1505,7 +1506,12 @@ defmodule Waarn.Config do
       case classifier_settings() do
         %{enabled: true, provider: provider, routes: routes} when is_map(routes) ->
           Enum.map(routes, fn {alias_name, _route} ->
-            %{model_name: alias_name, provider: provider, model: to_string(provider)}
+            %{
+              model_name: alias_name,
+              provider: provider,
+              model: to_string(provider),
+              model_info: %{"mode" => "chat"}
+            }
           end)
 
         _ ->
@@ -1713,6 +1719,7 @@ defmodule Waarn.Config do
     |> Map.put_new(:weight, 1)
     |> Map.put_new(:priority, 0)
     |> Map.put_new(:headers, %{})
+    |> Map.update(:model_info, %{}, &normalize_model_info/1)
   end
 
   defp normalize_entry({raw, idx}) do
@@ -1746,7 +1753,8 @@ defmodule Waarn.Config do
       anthropic_version: interpolate(params["anthropic_version"] || "2023-06-01"),
       weight: parse_int(params["weight"] || raw["weight"], 1),
       priority: parse_int(params["priority"] || raw["priority"], 0),
-      headers: interpolate_map(params["headers"] || %{})
+      headers: interpolate_map(params["headers"] || %{}),
+      model_info: normalize_model_info(raw["model_info"] || params["model_info"])
     }
   end
 
@@ -1837,6 +1845,95 @@ defmodule Waarn.Config do
 
   defp interpolate_map(map, resolve_value \\ &interpolate/1) when is_map(map) do
     Map.new(map, fn {k, v} -> {to_string(k), resolve_value.(v)} end)
+  end
+
+  defp resolve_model_info(params, existing) do
+    cond do
+      Map.has_key?(params, "model_info") ->
+        normalize_model_info(Map.get(params, "model_info"))
+
+      Map.has_key?(params, :model_info) ->
+        normalize_model_info(Map.get(params, :model_info))
+
+      existing ->
+        normalize_model_info(Map.get(existing, :model_info))
+
+      true ->
+        %{}
+    end
+  end
+
+  def normalize_model_info(raw) when is_map(raw) do
+    raw = Map.new(raw, fn {k, v} -> {to_string(k), v} end)
+
+    %{}
+    |> put_model_info_string(raw, "mode")
+    |> put_model_info_bool(raw, "supports_reasoning")
+    |> put_model_info_bool(raw, "supports_function_calling")
+    |> put_model_info_bool(raw, "supports_vision")
+    |> put_model_info_bool(raw, "supports_pdf_input")
+    |> put_model_info_pos_int(raw, "max_input_tokens")
+    |> put_model_info_pos_int(raw, "max_output_tokens")
+    |> put_model_info_pos_int(raw, "max_tokens")
+    |> put_model_info_non_neg_float(raw, "input_cost_per_token")
+    |> put_model_info_non_neg_float(raw, "output_cost_per_token")
+    |> put_model_info_string_list(raw, "reasoning_effort_levels", true)
+    |> put_model_info_string(raw, "default_reasoning_effort", true)
+    |> put_model_info_string_list(raw, "supported_openai_params", false)
+  end
+
+  def normalize_model_info(_), do: %{}
+
+  defp put_model_info_string(acc, raw, key, downcase? \\ false) do
+    case blank_to_nil(raw[key]) do
+      val when is_binary(val) ->
+        normalized = if downcase?, do: String.downcase(val), else: val
+        Map.put(acc, key, normalized)
+
+      _ ->
+        acc
+    end
+  end
+
+  defp put_model_info_bool(acc, raw, key) do
+    case raw[key] do
+      val when is_boolean(val) -> Map.put(acc, key, val)
+      "true" -> Map.put(acc, key, true)
+      "false" -> Map.put(acc, key, false)
+      _ -> acc
+    end
+  end
+
+  defp put_model_info_pos_int(acc, raw, key) do
+    case parse_int(raw[key], nil) do
+      val when is_integer(val) and val > 0 -> Map.put(acc, key, val)
+      _ -> acc
+    end
+  end
+
+  defp put_model_info_non_neg_float(acc, raw, key) do
+    case parse_float(raw[key], nil) do
+      val when is_float(val) and val >= 0.0 -> Map.put(acc, key, val)
+      _ -> acc
+    end
+  end
+
+  defp put_model_info_string_list(acc, raw, key, downcase?) do
+    case raw[key] do
+      list when is_list(list) ->
+        values =
+          list
+          |> Enum.filter(&is_binary/1)
+          |> Enum.map(&String.trim/1)
+          |> Enum.reject(&(&1 == ""))
+          |> Enum.map(fn val -> if downcase?, do: String.downcase(val), else: val end)
+          |> Enum.uniq()
+
+        if values == [], do: acc, else: Map.put(acc, key, values)
+
+      _ ->
+        acc
+    end
   end
 
   defp blank_to_nil(nil), do: nil
@@ -1934,7 +2031,8 @@ defmodule Waarn.Config do
       anthropic_version: blank_to_nil(cfg["anthropic_version"]) || "2023-06-01",
       weight: Map.get(row, :weight) || 1,
       priority: Map.get(row, :priority) || 0,
-      headers: %{}
+      headers: %{},
+      model_info: normalize_model_info(cfg["model_info"])
     }
   end
 
@@ -1951,7 +2049,8 @@ defmodule Waarn.Config do
               :project_id,
               :location,
               :region,
-              :anthropic_version
+              :anthropic_version,
+              :model_info
             ])
             |> Map.new(fn {k, v} -> {Atom.to_string(k), v} end)
 
