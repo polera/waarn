@@ -40,7 +40,7 @@ defmodule WaarnWeb.OpsEndpoint do
   plug Plug.Telemetry, event_prefix: [:phoenix, :ops_endpoint]
 
   plug Plug.Parsers,
-    parsers: [:urlencoded, :multipart, :json],
+    parsers: [:urlencoded, {:multipart, length: 1_000_000, file_length: 2_000_000}, :json],
     pass: ["*/*"],
     length: 2_000_000,
     json_decoder: Phoenix.json_library()
