@@ -6,6 +6,10 @@ defmodule WaarnWeb.ProxyRequestTest do
   test "recognizes harness product tokens and keeps only their version" do
     for {user_agent, harness, version} <- [
           {"claude-cli/2.1.0 (external, cli)", "Claude Code", "2.1.0"},
+          {"charm-crush/1.2.1 (https://charm.land/crush)", "Crush", "1.2.1"},
+          {"Charm-Crush/v1.2.1 (https://charm.land/crush)", "Crush", "1.2.1"},
+          {"Charm-Crush/v1.2.1-beta.1", "Crush", "1.2.1-beta.1"},
+          {"Charm-Crush/v1.2.1<script>", nil, nil},
           {"codex_cli_rs/0.94.0-alpha.1 (Mac OS 15.2.0)", "Codex CLI", "0.94.0-alpha.1"},
           {"codex_vscode/0.94.0", "Codex VS Code", "0.94.0"},
           {"OpenCode project agent", "OpenCode", nil},

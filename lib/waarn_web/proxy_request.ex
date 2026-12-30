@@ -7,9 +7,10 @@ defmodule WaarnWeb.ProxyRequest do
     "pi-coding-agent" => "Pi",
     "claude-cli" => "Claude Code",
     "codex_cli_rs" => "Codex CLI",
-    "codex_vscode" => "Codex VS Code"
+    "codex_vscode" => "Codex VS Code",
+    "charm-crush" => "Crush"
   }
-  @user_agent ~r/\A(?<product>[a-z][a-z0-9_-]*)(?:\/(?<version>[0-9][a-z0-9.+-]{0,63}))?(?=\s|\z)/i
+  @user_agent ~r/\A(?<product>[a-z][a-z0-9_-]*)(?:\/v?(?<version>[0-9][a-z0-9.+-]{0,63}))?(?=\s|\z)/i
   @opencode_user_agent ~r/\Aopencode\/[a-z0-9._-]{1,32}\/(?<version>[0-9][a-z0-9.+-]{0,63})\/[a-z0-9._-]{1,32}(?=\s|\z)/i
 
   def opts(conn, api_surface \\ :unspecified) do
